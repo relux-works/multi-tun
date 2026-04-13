@@ -13,8 +13,6 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.UiDevice
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Before
@@ -41,8 +39,8 @@ class TunnelRoutingPolicySmokeTest {
 
     @Test
     fun routeMasksAndBypassMasksAffectRealTraffic() {
-        val directRoutedIp = probeIpify(ROUTED_HOST)
-        val directBypassIp = probeIpify(BYPASS_HOST)
+        val directRoutedIp = IpifyProbeClient.probe(ROUTED_HOST)
+        val directBypassIp = IpifyProbeClient.probe(BYPASS_HOST)
 
         TunnelDeviceTestHarness.launchApp(
             device = device,
@@ -91,8 +89,8 @@ class TunnelRoutingPolicySmokeTest {
         )
         waitForDetailContains("TUN interface established", CONNECT_TIMEOUT)
 
-        val tunneledRoutedIp = probeIpify(ROUTED_HOST)
-        val bypassAfterConnectIp = probeIpify(BYPASS_HOST)
+        val tunneledRoutedIp = IpifyProbeClient.probe(ROUTED_HOST)
+        val bypassAfterConnectIp = IpifyProbeClient.probe(BYPASS_HOST)
         logProbe("direct_route", directRoutedIp)
         logProbe("direct_bypass", directBypassIp)
         logProbe("connected_route", tunneledRoutedIp)
@@ -120,31 +118,6 @@ class TunnelRoutingPolicySmokeTest {
         composeRule.waitUntil(timeoutMillis = DISCONNECT_TIMEOUT) {
             semanticsText(TunnelHomeTags.STATUS_PHASE) == TunnelPhase.Disconnected.name
         }
-    }
-
-    private fun probeIpify(host: String): String {
-        val client = OkHttpClient.Builder()
-            .retryOnConnectionFailure(false)
-            .build()
-        repeat(3) { attempt ->
-            runCatching {
-                val request = Request.Builder()
-                    .url("https://$host?format=text&ts=${System.currentTimeMillis()}")
-                    .header("Cache-Control", "no-cache")
-                    .build()
-                client.newCall(request).execute().use { response ->
-                    check(response.isSuccessful) { "HTTP ${response.code}" }
-                    response.body?.string().orEmpty().trim()
-                }.also { body ->
-                    check(body.isNotBlank()) { "empty response body" }
-                }
-            }.onSuccess { return it }
-
-            if (attempt < 2) {
-                Thread.sleep(1_000)
-            }
-        }
-        error("Failed to probe $host after retries.")
     }
 
     private fun logProbe(label: String, value: String) {
