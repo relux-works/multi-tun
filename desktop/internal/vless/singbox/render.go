@@ -425,9 +425,6 @@ func baseRouteRules(cfg config.ProjectConfig, mode string) []any {
 			"outbound":      "direct",
 		},
 	}
-	if cfg.SniffEnabled() {
-		rules = append([]any{buildSniffRule(cfg)}, rules...)
-	}
 	if mode == config.RenderModeTun {
 		rules = append([]any{
 			map[string]any{
@@ -435,6 +432,9 @@ func baseRouteRules(cfg config.ProjectConfig, mode string) []any {
 				"action":   "hijack-dns",
 			},
 		}, rules...)
+	}
+	if cfg.SniffEnabled() {
+		rules = append([]any{buildSniffRule(cfg)}, rules...)
 	}
 	return rules
 }

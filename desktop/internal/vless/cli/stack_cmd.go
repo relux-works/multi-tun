@@ -444,11 +444,34 @@ func (a *App) printStackResult(command string, report stack.StackReport, err err
 		fmt.Fprintf(a.stderr, "%s failed: %v\n", command, err)
 		return 1
 	}
-	if err := json.NewEncoder(a.stdout).Encode(report); err != nil {
-		fmt.Fprintf(a.stderr, "%s output failed: %v\n", command, err)
-		return 1
-	}
+	a.writeHumanStackReport(command, report)
 	return 0
+}
+
+func (a *App) writeHumanStackReport(command string, report stack.StackReport) {
+	activeCount := 0
+	for _, m := range report.Members {
+		if m.Active {
+			activeCount++
+		}
+	}
+	if len(report.Members) == 0 || activeCount == 0 {
+		fmt.Fprintf(a.stdout, "stack: %s (verdict: %s) — all tunnels stopped\n", report.State, report.Verdict)
+		return
+	}
+	fmt.Fprintf(a.stdout, "stack: %s (verdict: %s, %d/%d active)\n", report.State, report.Verdict, activeCount, len(report.Members))
+	for _, m := range report.Members {
+		bullet := "○"
+		if m.Active {
+			bullet = "●"
+		}
+		iface := m.Interface
+		if iface == "" {
+			iface = "-"
+		}
+		fmt.Fprintf(a.stdout, "  %s [%-7s] %-22s %-9s iface=%-8s pid=%-6d kind=%s\n",
+			bullet, m.Spec.Role, m.Spec.Selector, m.Status, iface, m.PID, m.Spec.Kind)
+	}
 }
 func (a *App) maybeStackStop(path, server string, args []string, force bool, timeout time.Duration) (bool, int) {
 	if len(args) > 1 {
@@ -670,9 +693,27 @@ func (a *App) maybeStackStatus(path, server, profile string, args []string) (boo
 		}
 		status.Members = members
 	}
-	if err := json.NewEncoder(a.stdout).Encode(status); err != nil {
-		fmt.Fprintf(a.stderr, "status output failed: %v\n", err)
-		return true, 1
+	activeCount := 0
+	for _, m := range status.Members {
+		if m.Active {
+			activeCount++
+		}
+	}
+	fmt.Fprintf(a.stdout, "stack: %s (%d active)\n", status.State, activeCount)
+	for _, m := range status.Members {
+		if !m.Active && selected == "" {
+			continue
+		}
+		bullet := "○"
+		if m.Active {
+			bullet = "●"
+		}
+		iface := m.Interface
+		if iface == "" {
+			iface = "-"
+		}
+		fmt.Fprintf(a.stdout, "  %s [%-7s] %-22s %-9s iface=%-8s pid=%-6d kind=%s\n",
+			bullet, m.Spec.Role, m.Spec.Selector, m.Status, iface, m.PID, m.Spec.Kind)
 	}
 	return true, 0
 }
