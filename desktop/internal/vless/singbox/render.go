@@ -83,8 +83,6 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 	proxyResolver := cfg.ProxyResolver()
 	if backend.AWG && (proxyResolver.Address == "1.1.1.1" || proxyResolver.Address == "8.8.8.8") {
 		proxyResolver.Address = "8.8.4.4"
-		proxyResolver.Port = 853
-		proxyResolver.TLSServerName = "dns.google"
 	}
 
 	if backend.Outbound == nil {
@@ -105,19 +103,30 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 	}
 	upstreamRouteExcludes := normalizeRouteExcludes(backend.UpstreamRouteExcludes)
 
-	dnsServers := []any{
-		map[string]any{
-			"type":        "tls",
-			"tag":         "dns-proxy",
-			"server":      proxyResolver.Address,
-			"server_port": proxyResolver.Port,
-			"detour":      "proxy",
-			"tls": map[string]any{
-				"enabled":     true,
-				"server_name": proxyResolver.TLSServerName,
-			},
+	dnsProxyServer := map[string]any{
+		"type":        "tls",
+		"tag":         "dns-proxy",
+		"server":      proxyResolver.Address,
+		"server_port": proxyResolver.Port,
+		"detour":      "proxy",
+		"tls": map[string]any{
+			"enabled":     true,
+			"server_name": proxyResolver.TLSServerName,
 		},
 	}
+	if backend.AWG {
+		// Inside the encrypted AmneziaWG tunnel, use UDP port 53 so Amnezia's
+		// in-tunnel DNS unblocker (rewriting Google AI / Gemini domains to its
+		// clean US relay IP) is preserved instead of being bypassed by DoT:853.
+		dnsProxyServer = map[string]any{
+			"type":        "udp",
+			"tag":         "dns-proxy",
+			"server":      proxyResolver.Address,
+			"server_port": 53,
+			"detour":      "proxy",
+		}
+	}
+	dnsServers := []any{dnsProxyServer}
 	if !useOverlayDNS || useBypassDNSRules || useUpstreamDirectDNS || useOverlayBypassDNSRules {
 		dnsServers = append([]any{
 			map[string]any{
