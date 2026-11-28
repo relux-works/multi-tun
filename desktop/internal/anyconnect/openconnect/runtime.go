@@ -507,12 +507,24 @@ func Connect(options ConnectOptions) (ConnectResult, error) {
 			cleanupErr := cleanupFailedOpenConnectAttempt(cacheDir, current, options.SuppressReconcile)
 			return ConnectResult{}, formatConnectError(withFailedStartCleanupError(err, cleanupErr), logPath)
 		}
+		current.Interface = firstNonEmpty(
+			findOpenConnectInterfaceFromLog(current.LogPath),
+			findTrackedOpenConnectInterface(current.PID),
+			findOpenConnectInterface(current.PID),
+			current.Interface,
+		)
 	}
 	if probeHosts := probeHostsForSession(current); len(probeHosts) > 0 {
 		writeProgressf(options.ProgressWriter, "phase: warming hostname routes")
 		if err := waitForProbeRouteWarmup(current, probeWarmupTimeout); err != nil {
 			writeProgressf(options.ProgressWriter, "warmup: hostname routes still converging")
 		}
+		current.Interface = firstNonEmpty(
+			findOpenConnectInterfaceFromLog(current.LogPath),
+			findTrackedOpenConnectInterface(current.PID),
+			findOpenConnectInterface(current.PID),
+			current.Interface,
+		)
 	}
 
 	if err := SaveMetadata(current); err != nil {
@@ -4024,6 +4036,15 @@ func findVPNCScript() string {
 		}
 	}
 	return ""
+}
+
+func ResolveSessionInterface(current CurrentSession) string {
+	return firstNonEmpty(
+		current.Interface,
+		findOpenConnectInterfaceFromLog(current.LogPath),
+		findTrackedOpenConnectInterface(current.PID),
+		findOpenConnectInterface(current.PID),
+	)
 }
 
 func findOpenConnectInterface(pid int) string {
