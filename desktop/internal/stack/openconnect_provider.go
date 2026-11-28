@@ -436,6 +436,9 @@ func (p *OpenConnectProvider) Status(ctx context.Context, spec MemberSpec) (Memb
 	if present == nil {
 		present = func(name string) bool { _, err := net.InterfaceByName(name); return err == nil }
 	}
+	if current.Interface == "" {
+		current.Interface = openconnect.ResolveSessionInterface(current)
+	}
 	if current.Interface == "" || !present(current.Interface) {
 		status = "degraded"
 	}
