@@ -852,9 +852,13 @@ func TestRenderAppliesConfiguredSniffAndTLSClientOptions(t *testing.T) {
 
 	route := root["route"].(map[string]any)
 	routeRules := route["rules"].([]any)
-	sniff := routeRules[2].(map[string]any)
+	sniff := routeRules[1].(map[string]any)
 	if got, want := sniff["action"], "sniff"; got != want {
 		t.Fatalf("sniff.action = %#v, want %#v", got, want)
+	}
+	hijack := routeRules[2].(map[string]any)
+	if got, want := hijack["action"], "hijack-dns"; got != want {
+		t.Fatalf("hijack.action = %#v, want %#v", got, want)
 	}
 	if got, want := sniff["timeout"], "1s"; got != want {
 		t.Fatalf("sniff.timeout = %#v, want %#v", got, want)
