@@ -115,11 +115,12 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 		},
 	}
 	if backend.AWG {
-		// Inside the encrypted AmneziaWG tunnel, use UDP port 53 so Amnezia's
-		// in-tunnel DNS unblocker (rewriting Google AI / Gemini domains to its
-		// clean US relay IP) is preserved instead of being bypassed by DoT:853.
+		// Inside the encrypted AmneziaWG tunnel, use TCP port 53 over SOCKS5 so
+		// Amnezia's in-tunnel DNS unblocker (rewriting Google AI / Gemini domains
+		// to its clean US relay IP 38.88.219.87) is preserved instead of being
+		// bypassed by DoT:853.
 		dnsProxyServer = map[string]any{
-			"type":        "udp",
+			"type":        "tcp",
 			"tag":         "dns-proxy",
 			"server":      proxyResolver.Address,
 			"server_port": 53,
