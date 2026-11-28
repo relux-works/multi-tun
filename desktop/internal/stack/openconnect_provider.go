@@ -496,12 +496,19 @@ func (p *OpenConnectProvider) Fragments(ctx context.Context, spec MemberSpec) (R
 	for _, ip := range append(append([]string(nil), current.GatewayIPs...), current.VPNNameservers...) {
 		r.RouteExcludes = append(r.RouteExcludes, ipPrefix(ip))
 	}
-	d := DNSFragment{Domains: append([]string(nil), current.VPNDomains...), BypassDomains: append([]string(nil), current.BypassSuffixes...), Nameservers: append([]string(nil), current.VPNNameservers...)}
+	iface := strings.TrimSpace(current.Interface)
+	if iface == "" || iface == "unknown" {
+		iface = strings.TrimSpace(openconnect.ResolveSessionInterface(current))
+	}
+	d := DNSFragment{Domains: append([]string(nil), current.VPNDomains...), BypassDomains: append([]string(nil), current.BypassSuffixes...), Nameservers: append([]string(nil), current.VPNNameservers...), Interface: iface}
 	if emitted := openconnect.SessionOverlayDNS(current); emitted != nil {
 		r.RouteExcludes = append(r.RouteExcludes, emitted.RouteExcludes...)
 		d.Domains = append(d.Domains, emitted.Domains...)
 		d.BypassDomains = append(d.BypassDomains, emitted.BypassDomains...)
 		d.Nameservers = append(d.Nameservers, emitted.Nameservers...)
+		if d.Interface == "" && emitted.Interface != "" {
+			d.Interface = emitted.Interface
+		}
 	}
 	r, d = MergeFragments([]PreparedMember{{Routing: r, DNS: d}})
 	return r, d, nil

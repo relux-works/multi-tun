@@ -334,6 +334,13 @@ func MergeFragments(members []PreparedMember) (RoutingFragment, DNSFragment) {
 		d.BypassDomains = append(d.BypassDomains, m.DNS.BypassDomains...)
 		d.Nameservers = append(d.Nameservers, m.DNS.Nameservers...)
 		d.SystemServers = append(d.SystemServers, m.DNS.SystemServers...)
+		if d.Interface == "" {
+			if m.DNS.Interface != "" {
+				d.Interface = m.DNS.Interface
+			} else if m.Interface != "" {
+				d.Interface = m.Interface
+			}
+		}
 	}
 	r.RouteExcludes = unique(r.RouteExcludes)
 	r.IncludeRoutes = unique(r.IncludeRoutes)

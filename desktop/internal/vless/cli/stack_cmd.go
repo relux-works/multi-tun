@@ -177,7 +177,7 @@ func explicitOverlay(r stack.RoutingFragment, d stack.DNSFragment) singbox.Rende
 	if len(r.RouteExcludes) == 0 && len(d.Domains) == 0 && len(d.Nameservers) == 0 && len(d.BypassDomains) == 0 {
 		return singbox.RenderOptions{}
 	}
-	return singbox.RenderOptions{OverlayDNS: &singbox.OverlayDNS{Domains: append([]string(nil), d.Domains...), BypassDomains: append([]string(nil), d.BypassDomains...), Nameservers: append([]string(nil), d.Nameservers...), RouteExcludes: append([]string(nil), r.RouteExcludes...)}}
+	return singbox.RenderOptions{OverlayDNS: &singbox.OverlayDNS{Domains: append([]string(nil), d.Domains...), BypassDomains: append([]string(nil), d.BypassDomains...), Nameservers: append([]string(nil), d.Nameservers...), RouteExcludes: append([]string(nil), r.RouteExcludes...), Interface: d.Interface}}
 }
 func (a *App) prepareStackTUN(ctx context.Context, root config.ProjectConfig, path string, spec stack.MemberSpec, r stack.RoutingFragment, d stack.DNSFragment, refresh bool) (stackTUNPrepared, error) {
 	if err := ctx.Err(); err != nil {
@@ -469,8 +469,12 @@ func (a *App) writeHumanStackReport(command string, report stack.StackReport) {
 		if iface == "" {
 			iface = "-"
 		}
-		fmt.Fprintf(a.stdout, "  %s [%-7s] %-22s %-9s iface=%-8s pid=%-6d kind=%s\n",
-			bullet, m.Spec.Role, m.Spec.Selector, m.Status, iface, m.PID, m.Spec.Kind)
+		extra := ""
+		if m.PAC != "" {
+			extra = "  pac=" + m.PAC
+		}
+		fmt.Fprintf(a.stdout, "  %s [%-7s] %-22s %-9s iface=%-8s pid=%-6d kind=%s%s\n",
+			bullet, m.Spec.Role, m.Spec.Selector, m.Status, iface, m.PID, m.Spec.Kind, extra)
 	}
 }
 func (a *App) maybeStackStop(path, server string, args []string, force bool, timeout time.Duration) (bool, int) {
@@ -712,8 +716,12 @@ func (a *App) maybeStackStatus(path, server, profile string, args []string) (boo
 		if iface == "" {
 			iface = "-"
 		}
-		fmt.Fprintf(a.stdout, "  %s [%-7s] %-22s %-9s iface=%-8s pid=%-6d kind=%s\n",
-			bullet, m.Spec.Role, m.Spec.Selector, m.Status, iface, m.PID, m.Spec.Kind)
+		extra := ""
+		if m.PAC != "" {
+			extra = "  pac=" + m.PAC
+		}
+		fmt.Fprintf(a.stdout, "  %s [%-7s] %-22s %-9s iface=%-8s pid=%-6d kind=%s%s\n",
+			bullet, m.Spec.Role, m.Spec.Selector, m.Status, iface, m.PID, m.Spec.Kind, extra)
 	}
 	return true, 0
 }

@@ -17,6 +17,7 @@ type OverlayDNS struct {
 	BypassDomains []string
 	Nameservers   []string
 	RouteExcludes []string
+	Interface     string
 }
 
 type RenderOptions struct {
@@ -127,13 +128,18 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 		}, dnsServers...)
 	}
 	if useOverlayDNS {
-		dnsServers = append(dnsServers, map[string]any{
+		dnsOverlayServer := map[string]any{
 			"type":        "udp",
 			"tag":         "dns-overlay",
 			"server":      overlayDNS.Nameservers[0],
 			"server_port": 53,
-			"detour":      "direct",
-		})
+		}
+		if overlayDNS.Interface != "" {
+			dnsOverlayServer["bind_interface"] = overlayDNS.Interface
+		} else {
+			dnsOverlayServer["detour"] = "direct"
+		}
+		dnsServers = append(dnsServers, dnsOverlayServer)
 	}
 	dnsRules := []any{}
 	if useBypassExcludeDNSRules {
@@ -371,6 +377,7 @@ func normalizeOverlayDNS(overlay *OverlayDNS) *OverlayDNS {
 		BypassDomains: normalizeOverlayDomains(overlay.BypassDomains),
 		Nameservers:   nameservers,
 		RouteExcludes: routeExcludes,
+		Interface:     strings.TrimSpace(overlay.Interface),
 	}
 }
 

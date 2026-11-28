@@ -28,6 +28,7 @@ type DNSFragment struct {
 	BypassDomains []string
 	Nameservers   []string
 	SystemServers []string
+	Interface     string
 }
 type MemberSpec struct {
 	Selector string
