@@ -82,6 +82,7 @@ type OverlayDNS struct {
 	BypassDomains []string
 	Nameservers   []string
 	RouteExcludes []string
+	Interface     string
 }
 
 type stopSnapshot struct {
@@ -248,11 +249,16 @@ func SessionOverlayDNS(current CurrentSession) *OverlayDNS {
 		bypassDomains = normalizeDomainSuffixesOpenConnect(current.BypassSuffixes)
 	}
 
+	iface := strings.TrimSpace(current.Interface)
+	if iface == "" || iface == "unknown" {
+		iface = strings.TrimSpace(ResolveSessionInterface(current))
+	}
 	return &OverlayDNS{
 		BypassDomains: append([]string(nil), bypassDomains...),
 		Domains:       append([]string(nil), spec.Domains...),
 		Nameservers:   append([]string(nil), spec.Nameservers...),
 		RouteExcludes: uniqueStrings(append(append([]string(nil), spec.RouteOverrides...), overlayGatewayRouteExcludes(current)...)),
+		Interface:     iface,
 	}
 }
 

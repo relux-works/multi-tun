@@ -26,6 +26,7 @@ func resolveRenderOptions(mode string) singbox.RenderOptions {
 			BypassDomains: append([]string(nil), overlay.BypassDomains...),
 			Nameservers:   append([]string(nil), overlay.Nameservers...),
 			RouteExcludes: append([]string(nil), overlay.RouteExcludes...),
+			Interface:     overlay.Interface,
 		},
 	}
 }
