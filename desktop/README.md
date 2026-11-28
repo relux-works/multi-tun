@@ -11,9 +11,8 @@ Desktop is the current executable workspace for this repo.
 
 ## Commands
 
-- `desktop/cmd/vless-tun`
-- `desktop/cmd/openconnect-tun`
+- `desktop/cmd/tun-wave`
+- `desktop/cmd/vpn-core`
 - `desktop/cmd/dump`
 - `desktop/cmd/cisco-dump`
-- `desktop/cmd/vpn-core`
 - `desktop/cmd/vpn-auth`
