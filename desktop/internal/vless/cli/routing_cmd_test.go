@@ -14,12 +14,12 @@ func TestRunRoutingBypassAndRouteAddRemove(t *testing.T) {
 	cfgPath := filepath.Join(dir, "config.json")
 	cfg := config.Default()
 	cfg.CacheDir = filepath.Join(dir, "cache")
-	if err := config.Save(cfgPath, cfg); err != nil {
+	if _, err := config.SaveConfig(cfgPath, cfg); err != nil {
 		t.Fatalf("save config: %v", err)
 	}
 
 	var stdout, stderr bytes.Buffer
-	app := New("tun-wave", &stdout, &stderr)
+	app := New(&stdout, &stderr)
 
 	if code := app.Run([]string{"bypass", "add", "--config", cfgPath, "--no-apply", "shopa.st", ".shopa.st"}); code != 0 {
 		t.Fatalf("bypass add code=%d stderr=%s", code, stderr.String())
