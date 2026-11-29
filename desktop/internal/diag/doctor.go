@@ -13,6 +13,7 @@ import (
 
 	"multi-tun/desktop/internal/core/failclosed"
 	"multi-tun/desktop/internal/core/vpncore"
+	"multi-tun/desktop/internal/vless/dsl"
 )
 
 type VPNCoreHealth struct {
@@ -58,16 +59,18 @@ type GuardHealth struct {
 	Error              string   `json:"error,omitempty"`
 }
 type SessionHealth struct {
-	Name       string `json:"name"`
-	Kind       string `json:"kind"`
-	State      string `json:"state"`
-	SessionID  string `json:"session_id,omitempty"`
-	PID        int    `json:"pid,omitempty"`
-	Interface  string `json:"interface,omitempty"`
-	Profile    string `json:"profile,omitempty"`
-	LogPath    string `json:"log_path,omitempty"`
-	Error      string `json:"error,omitempty"`
-	ConfigPath string `json:"config_path,omitempty"`
+	Name          string `json:"name"`
+	Kind          string `json:"kind"`
+	State         string `json:"state"`
+	SessionID     string `json:"session_id,omitempty"`
+	PID           int    `json:"pid,omitempty"`
+	Interface     string `json:"interface,omitempty"`
+	Profile       string `json:"profile,omitempty"`
+	ProfileID     string `json:"profile_id,omitempty"`
+	ResolvedAlias string `json:"resolved_alias,omitempty"`
+	LogPath       string `json:"log_path,omitempty"`
+	Error         string `json:"error,omitempty"`
+	ConfigPath    string `json:"config_path,omitempty"`
 }
 type DNSSummary struct {
 	PrimaryNameservers    []string         `json:"primary_nameservers"`
@@ -102,6 +105,17 @@ type DoctorReport struct {
 	Checks     []DoctorCheck      `json:"checks"`
 }
 
+// DSLTraceMatch summarizes the in-process DSL rule evaluation for tun-wave trace.
+type DSLTraceMatch struct {
+	Action        string            `json:"action"`
+	Outbound      string            `json:"outbound"`
+	DNSServer     string            `json:"dns_server"`
+	MatchedSource string            `json:"matched_source"`
+	MatchedRuleID string            `json:"matched_rule_id,omitempty"`
+	MatchedDetail string            `json:"matched_detail,omitempty"`
+	Trace         *dsl.ExplainTrace `json:"trace,omitempty"`
+}
+
 // Configuration carries only diagnostic policy and redacted authentication
 // metadata. Secret values must never cross this boundary.
 type Configuration struct {
@@ -112,6 +126,8 @@ type Configuration struct {
 	Policy         failclosed.Policy
 	ConfigPath     string
 	Auth           []AuthHealth
+	Catalog        map[string]*dsl.Expr
+	EvalDSL        func(host string, ips []netip.Addr, activeTunnels []string) *DSLTraceMatch
 }
 type Deps struct {
 	Now           func() time.Time

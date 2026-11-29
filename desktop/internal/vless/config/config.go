@@ -72,6 +72,7 @@ type ProjectConfig struct {
 	Default               *DefaultConfig           `json:"default,omitempty"`
 	Network               NetworkConfig            `json:"network,omitempty"`
 	Launch                *LaunchConfig            `json:"launch,omitempty"`
+	Catalog               map[string]CatalogEntry  `json:"catalog,omitempty"`
 	Routing               RoutingConfig            `json:"routing,omitempty"`
 	Engine                *EngineConfig            `json:"engine,omitempty"`
 	Singbox               *SingboxConfig           `json:"singbox,omitempty"`
@@ -85,6 +86,11 @@ type ProjectConfig struct {
 	SubscriptionURL string        `json:"subscription_url,omitempty"`
 	SelectedProfile string        `json:"selected_profile,omitempty"`
 	Render          *RenderConfig `json:"render,omitempty"`
+
+	// knownTunnels retains the server/profile tunnel inventory across Effective()
+	// projections (which clear Servers) so subsequent Validate() calls preserve
+	// accurate inTunnel(...) validation.
+	knownTunnels []string
 }
 
 type SetupOptions struct {
@@ -228,6 +234,7 @@ type RoutingConfig struct {
 	BypassExcludes    []string          `json:"bypass_exclude_suffixes,omitempty"`
 	Routes            []string          `json:"routes,omitempty"`
 	RouteDescriptions map[string]string `json:"route_descriptions,omitempty"`
+	Rules             []RoutingRule     `json:"rules,omitempty"`
 }
 
 type EngineConfig struct {
@@ -613,13 +620,13 @@ func (c ProjectConfig) withDefaultServerProfile(options SetupOptions) ProjectCon
 }
 
 func ResolveLoadPath(path string) (string, error) {
-	if path != "" {
-		return filepath.Abs(path)
+	if trimmed := strings.TrimSpace(path); trimmed != "" {
+		return filepath.Abs(expandUserHome(trimmed))
 	}
 
 	for _, name := range []string{EnvConfigPath, LegacyEnvConfigPath} {
-		if envPath := os.Getenv(name); envPath != "" {
-			return filepath.Abs(envPath)
+		if envPath := strings.TrimSpace(os.Getenv(name)); envPath != "" {
+			return filepath.Abs(expandUserHome(envPath))
 		}
 	}
 
@@ -638,6 +645,18 @@ func ResolveLoadPath(path string) (string, error) {
 	}
 
 	return globalPath, nil
+}
+
+func expandUserHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
 }
 
 func ResolveInitPath(path string) string {
@@ -682,6 +701,9 @@ func (c ProjectConfig) Validate() error {
 		return err
 	}
 	if err := c.validateProfileMatches(); err != nil {
+		return err
+	}
+	if err := c.ValidateDSL(false); err != nil {
 		return err
 	}
 	effective, _, err := c.Effective(SelectionOptions{AllowMissingProfile: true})
@@ -1055,6 +1077,8 @@ func (c ProjectConfig) Effective(options SelectionOptions) (ProjectConfig, Effec
 	}
 
 	effective := c
+	effective.knownTunnels = c.KnownTunnels()
+	effective.Catalog = cloneCatalog(c.Catalog)
 	effective.Current = nil
 	effective.Servers = nil
 	effective.Stack = nil
@@ -1348,6 +1372,11 @@ func mergeRoutingConfig(base RoutingConfig, override *RoutingConfig) RoutingConf
 	}
 	if override.RouteDescriptions != nil {
 		result.RouteDescriptions = cloneStringMap(override.RouteDescriptions)
+	}
+	if override.Rules != nil {
+		result.Rules = mergeRoutingRules(base.Rules, override.Rules)
+	} else if base.Rules != nil {
+		result.Rules = cloneRoutingRules(base.Rules)
 	}
 	return result
 }
@@ -2010,12 +2039,7 @@ func validateLogLevel(value string) error {
 }
 
 func writeJSON(path string, value any) error {
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	return os.WriteFile(path, data, 0o644)
+	return writeJSONAtomic(path, value)
 }
 
 func defaultPathAbs() string {

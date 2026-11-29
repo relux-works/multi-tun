@@ -38,6 +38,12 @@ func NewWithName(stdout, stderr io.Writer, programName string) *App {
 }
 
 func (a *App) Run(args []string) int {
+	if strings.EqualFold(a.programName, "tun-wave-configurator") {
+		if len(args) > 0 && (args[0] == "config" || args[0] == "configurator") {
+			return a.runConfig(args[1:])
+		}
+		return a.runConfig(args)
+	}
 	if len(args) == 0 {
 		a.printUsage()
 		return 0
@@ -47,6 +53,8 @@ func (a *App) Run(args []string) int {
 	case "help", "-h", "--help":
 		a.printUsage()
 		return 0
+	case "config", "configurator":
+		return a.runConfig(args[1:])
 	case "setup":
 		return a.runSetup(args[1:])
 	case "auth":
@@ -584,11 +592,14 @@ func (a *App) printUsage() {
 	fmt.Fprintf(a.stdout, "  %s render [--config path] [--server name | server [profile]] [--profile name] [--selector selector] [--transport tcp|grpc] [--output path] [--refresh]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s failclosed status|apply|on|off [--config path]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s guard on|off|status [--config path]\n", a.programName)
+	fmt.Fprintf(a.stdout, "  %s config guide|schema|query|eval|mutate|batch|rule|catalog|guard|validate|preview [--config path]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s auth <server|migrate> [--stdin | --clipboard | --check | --delete] [--service name] [--fallback-service name] [--account name] [--allow-placeholder]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s doctor [--config path] [--json]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s trace [--config path] [--json] [--timeout duration] [--http-scheme https|http] [--no-http] <host>\n", a.programName)
 	fmt.Fprintln(a.stdout)
 	fmt.Fprintln(a.stdout, "Aliases:")
+	fmt.Fprintf(a.stdout, "  %s configurator ... -> %s config ...\n", a.programName, a.programName)
+	fmt.Fprintln(a.stdout, "  tun-wave-configurator symlink invokes the configurator directly.")
 	fmt.Fprintf(a.stdout, "  %s auth amnezia [--stdin | --clipboard | --check | --delete]\n", a.programName)
 	fmt.Fprintln(a.stdout, "  vless-tun symlink compatibility uses the same CLI.")
 	fmt.Fprintln(a.stdout, "  run, connect -> start")
