@@ -29,18 +29,20 @@ const MaxEntries = 4096
 // last seen while the tunnel was up.
 const AddressTTL = 24 * time.Hour
 
-// Service is one fail-closed service: domain suffixes and fixed ranges.
+// Service is one fail-closed service: domain suffixes, exact hosts, fixed ranges,
+// and optional allowed tunnel identifiers (e.g. ["amnezia/us", "phantombot/us"]).
 type Service struct {
 	Name    string   `json:"name"`
 	Domains []string `json:"domains,omitempty"`
 	// Hosts are exact endpoints the client is known to use; they are resolved
 	// in addition to each domain's apex, api and www names.
-	Hosts []string `json:"hosts,omitempty"`
-	CIDRs []string `json:"cidrs,omitempty"`
+	Hosts          []string `json:"hosts,omitempty"`
+	CIDRs          []string `json:"cidrs,omitempty"`
+	AllowedTunnels []string `json:"allowed_tunnels,omitempty"`
 }
 
-// Catalog is the built-in service catalog. Only DefaultEnabled is enabled
-// when the configuration names nothing.
+// Catalog is the built-in service catalog. Runtime configs may override or add
+// arbitrary services via fail_closed.catalog, fail_closed.rules, or inline objects in fail_closed.services.
 var Catalog = map[string]Service{
 	"codex": {
 		Name:    "codex",
@@ -71,6 +73,7 @@ var DefaultEnabled = []string{"codex"}
 type Policy struct {
 	Enabled         bool
 	TunnelInterface string
+	AllowedTunnels  []string
 	Services        []Service
 }
 
@@ -89,9 +92,29 @@ var (
 // Resolve turns the configured fields into a Policy. A nil enabled means true;
 // nil entries mean DefaultEnabled.
 func Resolve(enabled *bool, tunnelInterface string, entries []Entry) (Policy, error) {
-	p := Policy{Enabled: enabled == nil || *enabled, TunnelInterface: strings.TrimSpace(tunnelInterface)}
+	return ResolveWithConfig(enabled, tunnelInterface, nil, nil, entries)
+}
+
+// ResolveWithConfig resolves a Policy with runtime allowed_tunnels and custom catalog overrides from config.json.
+func ResolveWithConfig(enabled *bool, tunnelInterface string, allowedTunnels []string, customCatalog map[string]Service, entries []Entry) (Policy, error) {
+	p := Policy{
+		Enabled:         enabled == nil || *enabled,
+		TunnelInterface: strings.TrimSpace(tunnelInterface),
+		AllowedTunnels:  normalizeAllowedTunnels(allowedTunnels),
+	}
 	if p.TunnelInterface != "" && !utunRE.MatchString(p.TunnelInterface) {
 		return Policy{}, fmt.Errorf("fail_closed.tunnel_interface %q must be a utun interface name such as utun233", p.TunnelInterface)
+	}
+	effCatalog := make(map[string]Service, len(Catalog)+len(customCatalog))
+	for k, v := range Catalog {
+		effCatalog[k] = v
+	}
+	for k, v := range customCatalog {
+		name := strings.TrimSpace(k)
+		if v.Name == "" {
+			v.Name = name
+		}
+		effCatalog[name] = v
 	}
 	if entries == nil {
 		for _, name := range DefaultEnabled {
@@ -104,12 +127,25 @@ func Resolve(enabled *bool, tunnelInterface string, entries []Entry) (Policy, er
 		switch {
 		case e.Service != nil:
 			svc = *e.Service
+			if base, ok := effCatalog[strings.TrimSpace(svc.Name)]; ok {
+				if len(svc.Domains) == 0 && len(svc.Hosts) == 0 && len(svc.CIDRs) == 0 {
+					svc.Domains = base.Domains
+					svc.Hosts = base.Hosts
+					svc.CIDRs = base.CIDRs
+				}
+				if len(svc.AllowedTunnels) == 0 {
+					svc.AllowedTunnels = base.AllowedTunnels
+				}
+			}
 		default:
-			c, ok := Catalog[strings.TrimSpace(e.Name)]
+			c, ok := effCatalog[strings.TrimSpace(e.Name)]
 			if !ok {
-				return Policy{}, fmt.Errorf("fail_closed.services[%d]: %q is not a catalog service (%s); give a full object with domains or cidrs instead", i, e.Name, strings.Join(catalogNames(), ", "))
+				return Policy{}, fmt.Errorf("fail_closed.services[%d]: %q is not a catalog service (%s); give a full object with domains or cidrs instead", i, e.Name, strings.Join(catalogNamesFrom(effCatalog), ", "))
 			}
 			svc = c
+		}
+		if len(svc.AllowedTunnels) == 0 && len(p.AllowedTunnels) > 0 {
+			svc.AllowedTunnels = append([]string(nil), p.AllowedTunnels...)
 		}
 		norm, err := normalizeService(svc)
 		if err != nil {
@@ -125,16 +161,34 @@ func Resolve(enabled *bool, tunnelInterface string, entries []Entry) (Policy, er
 }
 
 func catalogNames() []string {
-	names := make([]string, 0, len(Catalog))
-	for n := range Catalog {
+	return catalogNamesFrom(Catalog)
+}
+
+func catalogNamesFrom(cat map[string]Service) []string {
+	names := make([]string, 0, len(cat))
+	for n := range cat {
 		names = append(names, n)
 	}
 	sort.Strings(names)
 	return names
 }
 
+func normalizeAllowedTunnels(in []string) []string {
+	var out []string
+	for _, raw := range in {
+		v := strings.ToLower(strings.TrimSpace(raw))
+		if v != "" && !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 func normalizeService(s Service) (Service, error) {
-	out := Service{Name: strings.TrimSpace(s.Name)}
+	out := Service{
+		Name:           strings.TrimSpace(s.Name),
+		AllowedTunnels: normalizeAllowedTunnels(s.AllowedTunnels),
+	}
 	if !serviceNameRE.MatchString(out.Name) {
 		return Service{}, fmt.Errorf("service name %q must be 1-32 lowercase letters, digits or hyphens", s.Name)
 	}
@@ -173,6 +227,58 @@ func normalizeService(s Service) (Service, error) {
 		return Service{}, fmt.Errorf("service %q needs at least one domain, host or cidr", out.Name)
 	}
 	return out, nil
+}
+
+// MatchTunnelRule reports whether any active tunnel identifier (such as "amnezia/us",
+// "amnezia-us-west", "phantombot/us") matches an allowed pattern ("amnezia/us", "phantombot/us").
+func MatchTunnelRule(allowed []string, activeIdents ...string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	var normActive []string
+	for _, a := range activeIdents {
+		v := strings.ToLower(strings.TrimSpace(a))
+		if v != "" {
+			normActive = append(normActive, v)
+		}
+	}
+	if len(normActive) == 0 {
+		return false
+	}
+	for _, rawPat := range allowed {
+		pat := strings.ToLower(strings.TrimSpace(rawPat))
+		if pat == "" {
+			continue
+		}
+		patDash := strings.ReplaceAll(pat, "/", "-")
+		for _, act := range normActive {
+			actDash := strings.ReplaceAll(act, "/", "-")
+			if act == pat || actDash == patDash ||
+				strings.HasPrefix(act, pat+"-") || strings.HasPrefix(act, pat+"/") ||
+				strings.HasPrefix(actDash, patDash+"-") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// AllowsTunnel reports whether s is permitted on the given active tunnel identifiers.
+func (s Service) AllowsTunnel(activeIdents ...string) bool {
+	return MatchTunnelRule(s.AllowedTunnels, activeIdents...)
+}
+
+// AllowsTunnel reports whether the policy permits the given active tunnel identifiers.
+func (p Policy) AllowsTunnel(activeIdents ...string) bool {
+	if len(p.AllowedTunnels) > 0 && !MatchTunnelRule(p.AllowedTunnels, activeIdents...) {
+		return false
+	}
+	for _, s := range p.Services {
+		if len(s.AllowedTunnels) > 0 && !s.AllowsTunnel(activeIdents...) {
+			return false
+		}
+	}
+	return true
 }
 
 func validDomain(d string) error {

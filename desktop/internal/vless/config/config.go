@@ -530,8 +530,15 @@ func SetFailClosedEnabled(path string, enabled bool) (ProjectConfig, string, err
 	if cfg.FailClosed == nil {
 		cfg.FailClosed = &FailClosedConfig{}
 	}
-	if len(cfg.FailClosed.Services) == 0 {
-		cfg.FailClosed.Services = []FailClosedServiceRef{{Name: "codex"}, {Name: "claude"}}
+	if len(cfg.FailClosed.Services) == 0 && len(cfg.FailClosed.Rules) == 0 {
+		cfg.FailClosed.Services = []FailClosedServiceRef{
+			{Name: "antigravity"},
+			{Name: "codex"},
+			{Name: "claude"},
+		}
+		if _, hasGoogle := cfg.FailClosed.Catalog["google"]; hasGoogle {
+			cfg.FailClosed.Services = append(cfg.FailClosed.Services, FailClosedServiceRef{Name: "google"})
+		}
 	}
 	val := enabled
 	cfg.FailClosed.Enabled = &val
@@ -949,9 +956,12 @@ func (c ProjectConfig) validateFlat() error {
 
 // FailClosedConfig is the fail_closed section of the project config.
 type FailClosedConfig struct {
-	Enabled         *bool                  `json:"enabled,omitempty"`
-	TunnelInterface string                 `json:"tunnel_interface,omitempty"`
-	Services        []FailClosedServiceRef `json:"services,omitempty"`
+	Enabled         *bool                         `json:"enabled,omitempty"`
+	TunnelInterface string                        `json:"tunnel_interface,omitempty"`
+	AllowedTunnels  []string                      `json:"allowed_tunnels,omitempty"`
+	Catalog         map[string]failclosed.Service `json:"catalog,omitempty"`
+	Rules           []failclosed.Service          `json:"rules,omitempty"`
+	Services        []FailClosedServiceRef        `json:"services,omitempty"`
 }
 
 // FailClosedServiceRef is a catalog service name ("codex") or a full service object.
@@ -988,23 +998,29 @@ func (r FailClosedServiceRef) MarshalJSON() ([]byte, error) {
 // defaults to network.tun.interface_name.
 func (c ProjectConfig) FailClosedPolicy() (failclosed.Policy, error) {
 	var (
-		enabled *bool
-		iface   string
-		entries []failclosed.Entry
+		enabled        *bool
+		iface          string
+		allowedTunnels []string
+		customCatalog  map[string]failclosed.Service
+		entries        []failclosed.Entry
 	)
 	if fc := c.FailClosed; fc != nil {
-		enabled, iface = fc.Enabled, fc.TunnelInterface
-		if fc.Services != nil {
-			entries = make([]failclosed.Entry, 0, len(fc.Services))
+		enabled, iface, allowedTunnels, customCatalog = fc.Enabled, fc.TunnelInterface, fc.AllowedTunnels, fc.Catalog
+		if fc.Services != nil || len(fc.Rules) > 0 {
+			entries = make([]failclosed.Entry, 0, len(fc.Services)+len(fc.Rules))
 			for _, ref := range fc.Services {
 				entries = append(entries, failclosed.Entry{Name: ref.Name, Service: ref.Service})
+			}
+			for i := range fc.Rules {
+				svc := fc.Rules[i]
+				entries = append(entries, failclosed.Entry{Name: svc.Name, Service: &svc})
 			}
 		}
 	}
 	if strings.TrimSpace(iface) == "" {
 		iface = c.TunInterfaceName()
 	}
-	return failclosed.Resolve(enabled, iface, entries)
+	return failclosed.ResolveWithConfig(enabled, iface, allowedTunnels, customCatalog, entries)
 }
 
 func (c ProjectConfig) Effective(options SelectionOptions) (ProjectConfig, EffectiveSelection, error) {

@@ -86,3 +86,34 @@ func TestFailClosedRefusals(t *testing.T) {
 		t.Error("object with unknown field 'domain' was accepted")
 	}
 }
+
+func TestFailClosedRuntimeRulesAndAllowedTunnels(t *testing.T) {
+	raw := `{
+		"enabled": true,
+		"allowed_tunnels": ["amnezia/us", "phantombot/us"],
+		"catalog": {
+			"google": {
+				"name": "google",
+				"domains": ["gemini.google.com", "generativelanguage.googleapis.com", "aistudio.google.com"]
+			}
+		},
+		"services": ["antigravity", "google", "codex"],
+		"rules": [
+			{"name": "custom-ai", "domains": ["ai.example.org"]}
+		]
+	}`
+	cfg := parseFailClosed(t, raw)
+	p, err := cfg.FailClosedPolicy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Services) != 4 {
+		t.Fatalf("expected 4 services, got %d", len(p.Services))
+	}
+	if !p.AllowsTunnel("amnezia/us") || !p.AllowsTunnel("amnezia-us-west") || !p.AllowsTunnel("phantombot/us") {
+		t.Fatalf("expected amnezia/us and phantombot/us to be allowed by policy")
+	}
+	if p.AllowsTunnel("phantombot/ru-yt") || p.AllowsTunnel("fortinetz/tr") {
+		t.Fatalf("expected non-US tunnel to be rejected by policy")
+	}
+}

@@ -21,7 +21,8 @@ type OverlayDNS struct {
 }
 
 type RenderOptions struct {
-	OverlayDNS *OverlayDNS
+	OverlayDNS  *OverlayDNS
+	TunnelIdent []string
 }
 
 func Render(cfg config.ProjectConfig, profile model.Profile) ([]byte, error) {
@@ -78,6 +79,29 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 	bypassSuffixes := cfg.NormalizedBypassSuffixes()
 	bypassExcludes := cfg.NormalizedBypassExcludes()
 	directRoutes := cfg.NormalizedRoutes()
+	var guardBlockDomains, guardBlockCIDRs []string
+	if cfg.FailClosed != nil {
+		if fcPolicy, fcErr := cfg.FailClosedPolicy(); fcErr == nil && fcPolicy.Enabled {
+			activeIdents := append([]string(nil), options.TunnelIdent...)
+			if strings.TrimSpace(profile.ID) != "" {
+				activeIdents = append(activeIdents, strings.TrimSpace(profile.ID))
+			}
+			for _, svc := range fcPolicy.Services {
+				if len(svc.AllowedTunnels) == 0 {
+					continue
+				}
+				if len(activeIdents) > 0 && !svc.AllowsTunnel(activeIdents...) {
+					guardBlockDomains = appendUniqueStrings(guardBlockDomains, svc.Domains...)
+					guardBlockDomains = appendUniqueStrings(guardBlockDomains, svc.Hosts...)
+					guardBlockCIDRs = appendUniqueStrings(guardBlockCIDRs, svc.CIDRs...)
+				} else {
+					bypassExcludes = appendUniqueStrings(bypassExcludes, svc.Domains...)
+					bypassExcludes = appendUniqueStrings(bypassExcludes, svc.Hosts...)
+				}
+			}
+		}
+	}
+	useGuardBlock := len(guardBlockDomains) > 0 || len(guardBlockCIDRs) > 0
 	overlayDNS := normalizeOverlayDNS(options.OverlayDNS)
 	useOverlayDNS := mode == config.RenderModeTun && overlayDNS != nil
 	proxyResolver := cfg.ProxyResolver()
@@ -152,6 +176,12 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 		dnsServers = append(dnsServers, dnsOverlayServer)
 	}
 	dnsRules := []any{}
+	if useGuardBlock && len(guardBlockDomains) > 0 {
+		dnsRules = append(dnsRules, map[string]any{
+			"rule_set": []string{"guard-block"},
+			"action":   "reject",
+		})
+	}
 	if useBypassExcludeDNSRules {
 		dnsRules = append(dnsRules, map[string]any{
 			"rule_set": []string{"proxy-exceptions"},
@@ -202,6 +232,25 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 			"rule_set": []string{"upstream-direct"},
 			"action":   "route",
 			"outbound": "direct",
+		})
+	}
+
+	if useGuardBlock {
+		ruleEntry := map[string]any{}
+		if len(guardBlockDomains) > 0 {
+			ruleEntry["domain_suffix"] = guardBlockDomains
+		}
+		if len(guardBlockCIDRs) > 0 {
+			ruleEntry["ip_cidr"] = guardBlockCIDRs
+		}
+		routeRuleSet = append(routeRuleSet, map[string]any{
+			"type":  "inline",
+			"tag":   "guard-block",
+			"rules": []any{ruleEntry},
+		})
+		routeRules = append(routeRules, map[string]any{
+			"rule_set": []string{"guard-block"},
+			"action":   "reject",
 		})
 	}
 
@@ -389,6 +438,26 @@ func normalizeOverlayDNS(overlay *OverlayDNS) *OverlayDNS {
 		RouteExcludes: routeExcludes,
 		Interface:     strings.TrimSpace(overlay.Interface),
 	}
+}
+
+func appendUniqueStrings(dst []string, items ...string) []string {
+	for _, raw := range items {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		exists := false
+		for _, cur := range dst {
+			if strings.EqualFold(cur, v) {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			dst = append(dst, v)
+		}
+	}
+	return dst
 }
 
 func normalizeOverlayDomains(values []string) []string {
