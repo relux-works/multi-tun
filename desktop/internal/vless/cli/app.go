@@ -93,6 +93,8 @@ func (a *App) Run(args []string) int {
 		return a.runFailClosed(args[1:])
 	case "guard":
 		return a.runGuard(args[1:])
+	case "routing", "bypass", "route":
+		return a.runRouting(args[0], args[1:])
 	default:
 		fmt.Fprintf(a.stderr, "unknown command %q\n\n", args[0])
 		a.printUsage()

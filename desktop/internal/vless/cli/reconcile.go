@@ -33,6 +33,7 @@ func (a *App) runReconcile(args []string) int {
 		return 1
 	}
 	var current *session.CurrentSession
+	var matchedServer string
 	for _, target := range targets {
 		candidate, _, alive, err := currentSessionStateForSelection(target.cacheDir, target.launch)
 		if err != nil {
@@ -47,6 +48,7 @@ func (a *App) runReconcile(args []string) int {
 			return 1
 		}
 		current = candidate
+		matchedServer = target.label
 	}
 	if current == nil {
 		fmt.Fprintln(a.stdout, "reconcile: no active session")
@@ -58,7 +60,9 @@ func (a *App) runReconcile(args []string) int {
 	if desiredActive {
 		desiredDomains = normalizedReconcileDomains(desired.Domains)
 	}
-	if !*force && desiredActive == current.OverlayDNSActive && slices.Equal(desiredDomains, normalizedReconcileDomains(current.OverlayDNSDomains)) {
+	bypassesConverged := !current.StartOptionsRecorded ||
+		slices.Equal(normalizedReconcileDomains(cfg.NormalizedBypassSuffixes()), normalizedReconcileDomains(current.BypassSuffixes))
+	if !*force && bypassesConverged && desiredActive == current.OverlayDNSActive && slices.Equal(desiredDomains, normalizedReconcileDomains(current.OverlayDNSDomains)) {
 		fmt.Fprintf(a.stdout, "reconcile: already converged (overlay_active=%t)\n", desiredActive)
 		return 0
 	}
@@ -67,15 +71,19 @@ func (a *App) runReconcile(args []string) int {
 	if *configPath != "" {
 		reconnectArgs = append(reconnectArgs, "--config", *configPath)
 	}
-	if (current.ResolvedServer == "" || current.ResolvedAlias == "") && strings.TrimSpace(current.ProfileID) == "" {
+	resolvedServer := strings.TrimSpace(current.ResolvedServer)
+	if resolvedServer == "" {
+		resolvedServer = strings.TrimSpace(matchedServer)
+	}
+	if (resolvedServer == "" || current.ResolvedAlias == "") && strings.TrimSpace(current.ProfileID) == "" {
 		fmt.Fprintln(a.stderr, "reconcile failed: active session has no profile selector")
 		return 1
 	}
 	switch {
-	case current.ResolvedServer != "" && current.ResolvedAlias != "":
-		reconnectArgs = append(reconnectArgs, current.ResolvedServer+"/"+current.ResolvedAlias)
-	case current.ResolvedServer != "":
-		reconnectArgs = append(reconnectArgs, "--server", current.ResolvedServer, "--selector", current.ProfileID)
+	case resolvedServer != "" && current.ResolvedAlias != "":
+		reconnectArgs = append(reconnectArgs, resolvedServer+"/"+current.ResolvedAlias)
+	case resolvedServer != "":
+		reconnectArgs = append(reconnectArgs, "--server", resolvedServer, "--selector", current.ProfileID)
 	default:
 		reconnectArgs = append(reconnectArgs, "--selector", current.ProfileID)
 	}
