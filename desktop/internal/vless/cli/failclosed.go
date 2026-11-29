@@ -298,6 +298,9 @@ func (a *App) refreshFailClosedTable(policy failclosed.Policy, tunnelUp bool, tu
 func (a *App) printFailClosedStatus(policy failclosed.Policy, tunnelUp bool) int {
 	fmt.Fprintf(a.stdout, "config_enabled: %t\n", policy.Enabled)
 	fmt.Fprintf(a.stdout, "config_services: %s\n", serviceNames(policy))
+	if len(policy.AllowedTunnels) > 0 {
+		fmt.Fprintf(a.stdout, "allowed_tunnels: %s\n", strings.Join(policy.AllowedTunnels, ","))
+	}
 	fmt.Fprintf(a.stdout, "tunnel_interface: %s (%s)\n", policy.TunnelInterface, upDown(tunnelUp))
 	st, err := failClosedStatusCLI(vpncore.DefaultServiceConfig())
 	if err != nil {
@@ -388,7 +391,7 @@ func (a *App) applyFailClosedBeforeStart(cfg config.ProjectConfig) {
 
 func (a *App) runGuard(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintf(a.stderr, "usage: %s guard on|off|status [--config path]\n", a.programName)
+		fmt.Fprintf(a.stderr, "usage: %s guard on|off|apply|status [--config path]\n", a.programName)
 		return 2
 	}
 	sub := args[0]
@@ -403,10 +406,12 @@ func (a *App) runGuard(args []string) int {
 		return a.runGuardToggle(true, *configPath)
 	case "off":
 		return a.runGuardToggle(false, *configPath)
+	case "apply":
+		return a.runFailClosed(append([]string{"apply"}, args[1:]...))
 	case "status":
 		return a.runFailClosed(append([]string{"status"}, args[1:]...))
 	default:
-		fmt.Fprintf(a.stderr, "unknown guard command %q; use on, off or status\n", sub)
+		fmt.Fprintf(a.stderr, "unknown guard command %q; use on, off, apply or status\n", sub)
 		return 2
 	}
 }

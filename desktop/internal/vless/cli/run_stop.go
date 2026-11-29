@@ -649,6 +649,17 @@ func (a *App) prepareStart(cfg config.ProjectConfig, options startOptions) (prep
 	} else {
 		renderOptions = resolveRenderOptionsCLI(cfg.NetworkMode())
 	}
+	if len(renderOptions.TunnelIdent) == 0 {
+		if srv := strings.TrimSpace(options.serverName); srv != "" {
+			if prof := strings.TrimSpace(options.configProfile); prof != "" {
+				renderOptions.TunnelIdent = append(renderOptions.TunnelIdent, srv+"/"+prof)
+			}
+			renderOptions.TunnelIdent = append(renderOptions.TunnelIdent, srv)
+		}
+		if strings.TrimSpace(profile.ID) != "" {
+			renderOptions.TunnelIdent = append(renderOptions.TunnelIdent, strings.TrimSpace(profile.ID))
+		}
+	}
 	target := cfg.SingboxConfigPath()
 	if options.outputPath != "" {
 		target = options.outputPath
