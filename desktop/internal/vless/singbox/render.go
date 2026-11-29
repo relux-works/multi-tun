@@ -12,6 +12,17 @@ import (
 	"multi-tun/desktop/internal/vless/model"
 )
 
+// directDNSServer is the plain-UDP resolver behind dns-direct. A "local" DNS
+// server follows the macOS primary resolver, and the networksetup DNS handoff
+// points that resolver back into the TUN, so local lookups re-entered
+// hijack-dns and looped. The address is also excluded from the TUN routes so
+// dns-direct queries cannot be captured even when the direct dialer is not
+// bound to the physical interface.
+const (
+	directDNSServer       = "77.88.8.8"
+	directDNSRouteExclude = directDNSServer + "/32"
+)
+
 type OverlayDNS struct {
 	Domains       []string
 	BypassDomains []string
@@ -36,7 +47,6 @@ func RenderWithOptions(cfg config.ProjectConfig, profile model.Profile, options 
 	}
 	return renderWithProxyOutbound(cfg, profile, options, proxyRenderBackend{
 		Outbound:              proxyOutbound,
-		UseUpstreamDirectDNS:  upstreamHostNeedsDirectDNS(profile),
 		UpstreamRouteExcludes: upstreamRouteExcludeCIDRs(profile),
 	})
 }
@@ -59,7 +69,6 @@ func RenderXrayFrontendWithOptions(cfg config.ProjectConfig, profile model.Profi
 func RenderAWGFrontendWithOptions(cfg config.ProjectConfig, profile model.Profile, options RenderOptions) ([]byte, error) {
 	return renderWithProxyOutbound(cfg, profile, options, proxyRenderBackend{
 		Outbound:              map[string]any{"type": "socks", "tag": "proxy", "server": cfg.AWGSocksListen(), "server_port": cfg.AWGSocksPort(), "version": "5"},
-		UseUpstreamDirectDNS:  upstreamHostNeedsDirectDNS(profile),
 		UpstreamRouteExcludes: upstreamRouteExcludeCIDRs(profile),
 		DirectProcessNames:    cfg.AWGProcessNames(),
 		AWG:                   true,
@@ -68,7 +77,6 @@ func RenderAWGFrontendWithOptions(cfg config.ProjectConfig, profile model.Profil
 
 type proxyRenderBackend struct {
 	Outbound              map[string]any
-	UseUpstreamDirectDNS  bool
 	UpstreamRouteExcludes []string
 	DirectProcessNames    []string
 	AWG                   bool
@@ -117,7 +125,6 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 		return nil, fmt.Errorf("proxy outbound is required")
 	}
 	proxyOutbound := backend.Outbound
-	useUpstreamDirectDNS := backend.UseUpstreamDirectDNS
 
 	useBypassRules := len(bypassSuffixes) > 0
 	useBypassExcludes := len(bypassExcludes) > 0
@@ -125,10 +132,6 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 	useBypassDNSRules := mode == config.RenderModeTun && useBypassRules
 	useBypassExcludeDNSRules := mode == config.RenderModeTun && useBypassExcludes
 	useOverlayBypassDNSRules := useOverlayDNS && len(overlayDNS.BypassDomains) > 0
-	directDomainResolver := "dns-direct"
-	if useOverlayDNS {
-		directDomainResolver = "dns-proxy"
-	}
 	upstreamRouteExcludes := normalizeRouteExcludes(backend.UpstreamRouteExcludes)
 
 	dnsProxyServer := map[string]any{
@@ -155,15 +158,17 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 			"detour":      "proxy",
 		}
 	}
-	dnsServers := []any{dnsProxyServer}
-	if !useOverlayDNS || useBypassDNSRules || useUpstreamDirectDNS || useOverlayBypassDNSRules || dslBundle.NeedsDirectDNS {
-		dnsServers = append([]any{
-			map[string]any{
-				"type":   "local",
-				"tag":    "dns-direct",
-				"detour": "direct",
-			},
-		}, dnsServers...)
+	// dns-direct is always rendered: the direct outbound resolves through it in
+	// every mode, including while an overlay (corporate) resolver is active.
+	dnsServers := []any{
+		map[string]any{
+			"type":        "udp",
+			"tag":         "dns-direct",
+			"server":      directDNSServer,
+			"server_port": 53,
+			"detour":      "direct",
+		},
+		dnsProxyServer,
 	}
 	if useOverlayDNS {
 		dnsOverlayServer := map[string]any{
@@ -389,7 +394,7 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 			map[string]any{
 				"type":            "direct",
 				"tag":             "direct",
-				"domain_resolver": directDomainResolver,
+				"domain_resolver": "dns-direct",
 			},
 			map[string]any{
 				"type": "block",
@@ -582,11 +587,10 @@ func buildInbounds(cfg config.ProjectConfig, overlayDNS *OverlayDNS, upstreamRou
 	if overlayDNS != nil && len(overlayDNS.RouteExcludes) > 0 {
 		routeExcludes = append(routeExcludes, overlayDNS.RouteExcludes...)
 	}
-	if len(routeExcludes) > 0 {
-		normExcludes := normalizeRouteExcludes(routeExcludes)
-		inbound["route_exclude_address"] = normExcludes
-		inbound["address"] = avoidExcludedTunAddresses(cfg.TunAddresses(), normExcludes)
-	}
+	routeExcludes = append(routeExcludes, directDNSRouteExclude)
+	normExcludes := normalizeRouteExcludes(routeExcludes)
+	inbound["route_exclude_address"] = normExcludes
+	inbound["address"] = avoidExcludedTunAddresses(cfg.TunAddresses(), normExcludes)
 	return []any{inbound}, nil
 }
 

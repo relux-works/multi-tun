@@ -101,13 +101,12 @@ func TestRenderComposedDNSAndRoutePrecedenceAcrossBackends(t *testing.T) {
 						t.Fatal(err)
 					}
 					route := root["route"].(map[string]any)
-					wantResolver := "dns-direct"
-					if overlay {
-						wantResolver = "dns-proxy"
+					// The direct outbound resolves through dns-direct with and without
+					// an overlay resolver; dns-proxy would send direct lookups abroad.
+					if got := root["outbounds"].([]any)[1].(map[string]any)["domain_resolver"]; got != "dns-direct" {
+						t.Fatalf("direct.domain_resolver = %v, want dns-direct", got)
 					}
-					if got := root["outbounds"].([]any)[1].(map[string]any)["domain_resolver"]; got != wantResolver {
-						t.Fatalf("direct.domain_resolver = %v, want %s", got, wantResolver)
-					}
+					assertDirectDNSIsLoopFree(t, root)
 					first := route["rules"].([]any)[0].(map[string]any)
 					if !slices.Equal(first["process_name"].([]any), backend.processes) || first["action"] != "route" || first["outbound"] != "direct" {
 						t.Fatalf("process bypass = %v", first)
@@ -156,6 +155,185 @@ func TestRenderComposedDNSAndRoutePrecedenceAcrossBackends(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// directDNSContractViolation is the offline oracle for the dns-direct loop
+// fix. It reports the first violation of: exactly one dns-direct server, plain
+// UDP to directDNSServer:53 dialed through the direct outbound; no "local"
+// (system resolver) DNS server; the resolver address excluded exactly once
+// from TUN routes; and every resolver tag referenced by outbounds, the route
+// default resolver, DNS rules and dns.final rendered as a server. It reads the
+// rendered JSON only and does not prove live macOS resolver behaviour.
+func directDNSContractViolation(root map[string]any) error {
+	dns := root["dns"].(map[string]any)
+	tags := map[string]int{}
+	for _, raw := range dns["servers"].([]any) {
+		server := raw.(map[string]any)
+		tag, _ := server["tag"].(string)
+		tags[tag]++
+		if server["type"] == "local" {
+			return fmt.Errorf("dns server %q uses the system resolver: %v", tag, server)
+		}
+		if tag == "dns-direct" && (server["type"] != "udp" || server["server"] != directDNSServer || server["server_port"] != float64(53) || server["detour"] != "direct") {
+			return fmt.Errorf("dns-direct = %v, want udp %s:53 via direct", server, directDNSServer)
+		}
+	}
+	if tags["dns-direct"] != 1 {
+		return fmt.Errorf("dns-direct rendered %d times, want 1", tags["dns-direct"])
+	}
+	refs := []string{dns["final"].(string), root["route"].(map[string]any)["default_domain_resolver"].(map[string]any)["server"].(string)}
+	for _, raw := range root["outbounds"].([]any) {
+		if ref, ok := raw.(map[string]any)["domain_resolver"].(string); ok {
+			refs = append(refs, ref)
+		}
+	}
+	for _, raw := range dns["rules"].([]any) {
+		if ref, ok := raw.(map[string]any)["server"].(string); ok {
+			refs = append(refs, ref)
+		}
+	}
+	for _, ref := range refs {
+		if tags[ref] == 0 {
+			return fmt.Errorf("resolver %q referenced but not rendered", ref)
+		}
+	}
+	tun := root["inbounds"].([]any)[0].(map[string]any)
+	excludes, _ := tun["route_exclude_address"].([]any)
+	found := 0
+	for _, raw := range excludes {
+		if raw == directDNSRouteExclude {
+			found++
+		}
+	}
+	if found != 1 {
+		return fmt.Errorf("route_exclude_address = %v, want %s exactly once", excludes, directDNSRouteExclude)
+	}
+	return nil
+}
+
+func assertDirectDNSIsLoopFree(t *testing.T, root map[string]any) {
+	t.Helper()
+	if err := directDNSContractViolation(root); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func renderRoot(t *testing.T, render func(config.ProjectConfig, model.Profile, RenderOptions) ([]byte, error), cfg config.ProjectConfig, profile model.Profile, options RenderOptions) map[string]any {
+	t.Helper()
+	data, err := render(cfg, profile, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vpncore.ValidateSingBoxConfig(data); err != nil {
+		t.Fatalf("config refused: %v", err)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// Regression for the networksetup handoff loop: in every backend, with and
+// without an overlay resolver, and in the configuration that previously
+// dropped dns-direct (overlay active, no bypass suffixes, IP upstream), the
+// direct outbound resolves through a rendered plain-UDP dns-direct whose
+// address bypasses the TUN, and the always-on exclusion does not move the
+// default TUN address. Offline render only; no sing-box or OS TUN is started.
+func TestRenderDirectDNSAvoidsSystemResolverLoop(t *testing.T) {
+	t.Parallel()
+	ipPeer := model.Profile{UUID: "00000000-0000-0000-0000-000000000000", Host: "203.0.113.10", Port: 443}
+	hostPeer := ipPeer
+	hostPeer.Host = "vpn.example.com"
+	for _, backend := range []struct {
+		name    string
+		render  func(config.ProjectConfig, model.Profile, RenderOptions) ([]byte, error)
+		profile model.Profile
+	}{
+		{"VLESS/ip", RenderWithOptions, ipPeer},
+		{"VLESS/host", RenderWithOptions, hostPeer},
+		{"Xray", RenderXrayFrontendWithOptions, ipPeer},
+		{"AWG/ip", RenderAWGFrontendWithOptions, ipPeer},
+		{"AWG/host", RenderAWGFrontendWithOptions, hostPeer},
+	} {
+		for _, overlay := range []string{"none", "plain", "excludes-resolver"} {
+			t.Run(backend.name+"/overlay="+overlay, func(t *testing.T) {
+				cfg := config.Default()
+				cfg.Routing.BypassSuffixes = nil
+				cfg.Routing.BypassExcludes = nil
+				options := RenderOptions{}
+				if overlay != "none" {
+					options.OverlayDNS = &OverlayDNS{Domains: []string{"corp.example"}, Nameservers: []string{"10.23.16.4"}}
+				}
+				if overlay == "excludes-resolver" {
+					// A user-supplied duplicate of the resolver exclusion must not
+					// render twice.
+					options.OverlayDNS.RouteExcludes = []string{" " + directDNSRouteExclude + " ", "10.0.0.0/8"}
+				}
+				root := renderRoot(t, backend.render, cfg, backend.profile, options)
+				assertDirectDNSIsLoopFree(t, root)
+				if got := root["outbounds"].([]any)[1].(map[string]any)["domain_resolver"]; got != "dns-direct" {
+					t.Fatalf("direct.domain_resolver = %v, want dns-direct", got)
+				}
+				// Overlay-scoped names still resolve through the overlay server.
+				if overlay != "none" && renderedDomainTarget(root, "dns", "git.corp.example") != "dns-overlay" {
+					t.Fatal("overlay domain no longer resolves through dns-overlay")
+				}
+				for _, raw := range root["inbounds"].([]any)[0].(map[string]any)["address"].([]any) {
+					if !slices.Contains(cfg.TunAddresses(), raw.(string)) {
+						t.Fatalf("tun address %v rewritten; defaults %v", raw, cfg.TunAddresses())
+					}
+				}
+			})
+		}
+	}
+}
+
+// Instrument control: the oracle above must flag each known violation of the
+// contract, with the intended reason, while accepting the unmodified render.
+func TestDirectDNSContractViolationDetectsKnownBreaks(t *testing.T) {
+	t.Parallel()
+	cfg := config.Default()
+	options := RenderOptions{OverlayDNS: &OverlayDNS{Domains: []string{"corp.example"}, Nameservers: []string{"10.23.16.4"}}}
+	profile := model.Profile{UUID: "00000000-0000-0000-0000-000000000000", Host: "203.0.113.10", Port: 443}
+	if err := directDNSContractViolation(renderRoot(t, RenderWithOptions, cfg, profile, options)); err != nil {
+		t.Fatalf("positive control rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(root map[string]any)
+		want   string
+	}{
+		{"system resolver", func(root map[string]any) {
+			root["dns"].(map[string]any)["servers"].([]any)[0].(map[string]any)["type"] = "local"
+		}, "uses the system resolver"},
+		{"resolver routed into TUN", func(root map[string]any) {
+			tun := root["inbounds"].([]any)[0].(map[string]any)
+			tun["route_exclude_address"] = slices.DeleteFunc(tun["route_exclude_address"].([]any), func(v any) bool { return v == directDNSRouteExclude })
+		}, "want " + directDNSRouteExclude + " exactly once"},
+		{"dns-direct omitted", func(root map[string]any) {
+			dns := root["dns"].(map[string]any)
+			dns["servers"] = dns["servers"].([]any)[1:]
+		}, "dns-direct rendered 0 times"},
+		{"dangling resolver", func(root map[string]any) {
+			root["outbounds"].([]any)[1].(map[string]any)["domain_resolver"] = "dns-missing"
+		}, `resolver "dns-missing" referenced but not rendered`},
+		{"wrong resolver address", func(root map[string]any) {
+			root["dns"].(map[string]any)["servers"].([]any)[0].(map[string]any)["server"] = "8.8.4.4"
+		}, "want udp " + directDNSServer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := renderRoot(t, RenderWithOptions, cfg, profile, options)
+			if root["dns"].(map[string]any)["servers"].([]any)[0].(map[string]any)["tag"] != "dns-direct" {
+				t.Fatal("control setup: dns-direct is not the first server")
+			}
+			tc.mutate(root)
+			err := directDNSContractViolation(root)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("violation = %v, want %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -392,10 +570,12 @@ func TestRenderXrayFrontendUsesLocalSocksAndDirectProcessRule(t *testing.T) {
 		t.Fatalf("first route process_name = %#v, want [xray openconnect]", processNames)
 	}
 
+	// Xray dials the upstream itself, so only the dns-direct resolver is
+	// excluded from the TUN; the upstream endpoint must not be.
 	inbounds := root["inbounds"].([]any)
 	tunInbound := inbounds[0].(map[string]any)
-	if got := tunInbound["route_exclude_address"]; got != nil {
-		t.Fatalf("tun.route_exclude_address = %#v, want nil for xray frontend", got)
+	if got := tunInbound["route_exclude_address"].([]any); !slices.Equal(got, []any{directDNSRouteExclude}) {
+		t.Fatalf("tun.route_exclude_address = %#v, want only %q for xray frontend", got, directDNSRouteExclude)
 	}
 }
 
@@ -488,7 +668,7 @@ func TestRenderWithOverlayDNSPrecedesPublicSuffixBypasses(t *testing.T) {
 
 	outbounds := root["outbounds"].([]any)
 	direct := outbounds[1].(map[string]any)
-	if got, want := direct["domain_resolver"], "dns-proxy"; got != want {
+	if got, want := direct["domain_resolver"], "dns-direct"; got != want {
 		t.Fatalf("direct.domain_resolver = %#v, want %q", got, want)
 	}
 
@@ -498,10 +678,10 @@ func TestRenderWithOverlayDNSPrecedesPublicSuffixBypasses(t *testing.T) {
 	if !ok {
 		t.Fatalf("tun.route_exclude_address = %#v, want []any", tunInbound["route_exclude_address"])
 	}
-	if len(routeExcludes) != 4 {
-		t.Fatalf("tun.route_exclude_address = %#v, want four entries", routeExcludes)
+	if len(routeExcludes) != 5 {
+		t.Fatalf("tun.route_exclude_address = %#v, want five entries", routeExcludes)
 	}
-	for _, want := range []string{"203.0.113.77/32", "10.23.16.4/32", "10.23.0.23/32", "10.0.0.0/8"} {
+	for _, want := range []string{"203.0.113.77/32", "10.23.16.4/32", "10.23.0.23/32", "10.0.0.0/8", directDNSRouteExclude} {
 		if !containsAnyString(routeExcludes, want) {
 			t.Fatalf("tun.route_exclude_address = %#v, want %q", routeExcludes, want)
 		}
@@ -574,10 +754,12 @@ func TestRenderSkipsUpstreamExcludeForDomainHost(t *testing.T) {
 		t.Fatalf("json.Unmarshal returned error: %v", err)
 	}
 
+	// A hostname upstream has no endpoint CIDR to exclude; only the dns-direct
+	// resolver is excluded from the TUN.
 	inbounds := root["inbounds"].([]any)
 	tunInbound := inbounds[0].(map[string]any)
-	if got := tunInbound["route_exclude_address"]; got != nil {
-		t.Fatalf("tun.route_exclude_address = %#v, want nil for domain upstream", got)
+	if got := tunInbound["route_exclude_address"].([]any); !slices.Equal(got, []any{directDNSRouteExclude}) {
+		t.Fatalf("tun.route_exclude_address = %#v, want only %q for domain upstream", got, directDNSRouteExclude)
 	}
 
 	route := root["route"].(map[string]any)
@@ -1082,7 +1264,7 @@ func TestRenderAWGFrontendLoopProtection(t *testing.T) {
 				direct := false
 				for _, item := range dns["servers"].([]any) {
 					server := item.(map[string]any)
-					if server["tag"] == "dns-direct" && server["type"] == "local" && server["detour"] == "direct" {
+					if server["tag"] == "dns-direct" && server["type"] == "udp" && server["server"] == directDNSServer && server["detour"] == "direct" {
 						direct = true
 					}
 				}

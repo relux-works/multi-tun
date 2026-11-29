@@ -662,7 +662,8 @@ Resolves the selected profile from the cached subscription by default and writes
 
 - a TUN inbound
 - proxy detour for the rest of the traffic
-- optional direct DNS and direct outbound for configured suffix bypasses
+- direct DNS (`dns-direct`) as plain UDP to `77.88.8.8:53` dialed through the direct outbound, with `77.88.8.8/32` always excluded from the TUN routes. It never uses the macOS system resolver: the DNS handoff points that resolver back into the TUN, so system-resolver lookups re-entered `hijack-dns` and looped. The direct outbound resolves hostnames through `dns-direct`, also while an overlay (corporate) resolver is active
+- direct outbound for configured suffix bypasses
 - automatic direct routing and TUN route exclusion for IP-literal upstream VLESS endpoints, so the proxy server itself is not captured by broad full-TUN routes
 - default route sniffing, unless disabled through `singbox.sniff`
 - optional outbound TLS fragmentation, TLS record fragmentation, fallback delay, and TLS curve preferences from `singbox.tls`

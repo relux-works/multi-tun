@@ -28,7 +28,6 @@ type DSLCompileBundle struct {
 	GuardProxyRouteRules []any
 	RoutingDNSRules      []any
 	RoutingRouteRules    []any
-	NeedsDirectDNS       bool
 	Preview              []DSLPreviewRule
 }
 
@@ -184,9 +183,6 @@ func CompileConfigDSL(cfg config.ProjectConfig, activeIdents []string, includeDN
 			}
 			if !dnsCompiled.NeverMatch {
 				server := dnsServerForAction(action, r.DNSServer)
-				if server == "dns-direct" {
-					bundle.NeedsDirectDNS = true
-				}
 				dnsMap := attachDNSAction(dnsCompiled, action, server)
 				prev.DNSRule = dnsMap
 				bundle.RoutingDNSRules = append(bundle.RoutingDNSRules, dnsMap)
