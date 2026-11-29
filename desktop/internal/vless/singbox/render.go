@@ -587,6 +587,7 @@ func buildInbounds(cfg config.ProjectConfig, overlayDNS *OverlayDNS, upstreamRou
 	if overlayDNS != nil && len(overlayDNS.RouteExcludes) > 0 {
 		routeExcludes = append(routeExcludes, overlayDNS.RouteExcludes...)
 	}
+	routeExcludes = append(routeExcludes, cfg.NormalizedRoutes()...)
 	routeExcludes = append(routeExcludes, directDNSRouteExclude)
 	normExcludes := normalizeRouteExcludes(routeExcludes)
 	inbound["route_exclude_address"] = normExcludes
