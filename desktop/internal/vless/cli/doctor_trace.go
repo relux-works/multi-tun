@@ -55,6 +55,34 @@ func newDiagnosticsDeps(path string, timeout time.Duration) diag.Deps {
 		if err != nil {
 			c.Error = "invalid fail_closed policy"
 		}
+		if resolvedCatalog, cerr := cfg.ResolvedCatalog(); cerr == nil {
+			c.Catalog = resolvedCatalog
+		}
+		hasGuardWhen := false
+		for _, svc := range policy.Services {
+			if strings.TrimSpace(svc.When) != "" {
+				hasGuardWhen = true
+				break
+			}
+		}
+		if len(cfg.RoutingRules()) > 0 || len(cfg.Catalog) > 0 || hasGuardWhen {
+			cfgCopy := cfg
+			c.EvalDSL = func(host string, ips []netip.Addr, activeTunnels []string) *diag.DSLTraceMatch {
+				ev, evErr := cfgCopy.EvalHost(host, ips, activeTunnels)
+				if evErr != nil {
+					return nil
+				}
+				return &diag.DSLTraceMatch{
+					Action:        ev.Action,
+					Outbound:      ev.Outbound,
+					DNSServer:     ev.DNSServer,
+					MatchedSource: ev.MatchedSource,
+					MatchedRuleID: ev.MatchedRuleID,
+					MatchedDetail: ev.MatchedDetail,
+					Trace:         ev.WinningTrace,
+				}
+			}
+		}
 		effective, _, err := cfg.Effective(config.SelectionOptions{AllowMissingProfile: true})
 		if err == nil && effective.EngineType() != config.EngineOpenConnect {
 			c.ConfigPath = effective.SingboxConfigPath()
@@ -325,6 +353,8 @@ func diagnosticSessions(cfg config.ProjectConfig, present bool) ([]diag.SessionH
 			item.PID = current.PID
 			item.Interface = current.InterfaceName
 			item.Profile = current.ProfileName
+			item.ProfileID = current.ProfileID
+			item.ResolvedAlias = current.ResolvedAlias
 			item.LogPath = current.LogPath
 			item.ConfigPath = current.ConfigPath
 			if current.Engine != "" {

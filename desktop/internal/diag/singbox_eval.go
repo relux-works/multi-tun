@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"regexp"
 	"strings"
 )
 
@@ -51,15 +52,83 @@ func containsIP(ips []netip.Addr, cidr string) bool {
 	return false
 }
 
+func singBoxSuffixMatch(host, suffix string) bool {
+	if host == "" {
+		return false
+	}
+	s := strings.ToLower(strings.TrimSpace(suffix))
+	if s == "" || s == "." {
+		return false
+	}
+	s = strings.TrimSuffix(s, ".")
+	if strings.HasPrefix(s, ".") {
+		return strings.HasSuffix(host, s)
+	}
+	return host == s || strings.HasSuffix(host, "."+s)
+}
+
 // ruleMatch refuses unsupported predicates rather than claiming a routing match
 // that needs process, protocol, port or runtime rule-set information.
 func ruleMatch(r sbRule, sets map[string][]sbRule, host string, ips []netip.Addr, depth int) (bool, string, error) {
-	if depth > 12 {
-		return false, "", fmt.Errorf("recursive rule_set")
+	if depth > 64 {
+		return false, "", fmt.Errorf("recursive rule_set or logical rule")
+	}
+	if ruleType := sbString(r, "type"); ruleType != "" {
+		if ruleType != "logical" {
+			return false, "", fmt.Errorf("unsupported rule type %s", ruleType)
+		}
+		for k := range r {
+			switch k {
+			case "type", "mode", "rules", "invert", "action", "outbound", "server":
+			default:
+				return false, "", fmt.Errorf("unsupported logical predicate %s", k)
+			}
+		}
+		mode := sbString(r, "mode")
+		if mode != "and" && mode != "or" {
+			return false, "", fmt.Errorf("unsupported logical mode %q", mode)
+		}
+		var subRules []sbRule
+		if err := json.Unmarshal(r["rules"], &subRules); err != nil || len(subRules) == 0 {
+			return false, "", fmt.Errorf("logical rule requires non-empty rules array")
+		}
+		matched := mode == "and"
+		parts := make([]string, 0, len(subRules))
+		for _, sub := range subRules {
+			yes, why, err := ruleMatch(sub, sets, host, ips, depth+1)
+			if err != nil {
+				return false, "", err
+			}
+			if mode == "and" {
+				matched = matched && yes
+				if why != "" {
+					parts = append(parts, why)
+				}
+			} else {
+				matched = matched || yes
+				if yes && why != "" {
+					parts = append(parts, why)
+				}
+			}
+		}
+		var invert bool
+		if raw, ok := r["invert"]; ok {
+			if err := json.Unmarshal(raw, &invert); err != nil {
+				return false, "", err
+			}
+		}
+		if invert {
+			matched = !matched
+		}
+		reason := fmt.Sprintf("logical(%s: %s)", mode, strings.Join(parts, ", "))
+		if invert {
+			reason = "invert(" + reason + ")"
+		}
+		return matched, reason, nil
 	}
 	for k := range r {
 		switch k {
-		case "domain", "domain_suffix", "domain_keyword", "ip_cidr", "ip_is_private", "rule_set", "action", "outbound", "server", "invert":
+		case "domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr", "ip_is_private", "rule_set", "action", "outbound", "server", "invert":
 		default:
 			return false, "", fmt.Errorf("unsupported predicate %s", k)
 		}
@@ -69,7 +138,7 @@ func ruleMatch(r sbRule, sets map[string][]sbRule, host string, ips []netip.Addr
 	// inline sets are an additional group. Unsupported context is refused above.
 	destinationSet, destinationMatch := false, false
 	reasons := []string{}
-	for _, key := range []string{"domain", "domain_suffix", "domain_keyword", "ip_cidr", "ip_is_private"} {
+	for _, key := range []string{"domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr", "ip_is_private"} {
 		raw, exists := r[key]
 		if !exists {
 			continue
@@ -94,11 +163,17 @@ func ruleMatch(r sbRule, sets map[string][]sbRule, host string, ips []netip.Addr
 			for _, v := range values {
 				switch key {
 				case "domain":
-					matched = matched || host == normalizeHost(v)
+					matched = matched || (host != "" && host == normalizeHost(v))
 				case "domain_suffix":
-					matched = matched || suffixMatch(host, v)
+					matched = matched || singBoxSuffixMatch(host, v)
 				case "domain_keyword":
-					matched = matched || strings.Contains(host, strings.ToLower(v))
+					matched = matched || (host != "" && strings.Contains(host, strings.ToLower(v)))
+				case "domain_regex":
+					re, err := regexp.Compile(v)
+					if err != nil {
+						return false, "", fmt.Errorf("invalid domain_regex %q: %w", v, err)
+					}
+					matched = matched || (host != "" && re.MatchString(host))
 				case "ip_cidr":
 					matched = matched || containsIP(ips, v)
 				}
@@ -123,7 +198,7 @@ func ruleMatch(r sbRule, sets map[string][]sbRule, host string, ips []netip.Addr
 		if merge {
 			for k := range rules[0] {
 				switch k {
-				case "domain", "domain_suffix", "domain_keyword", "ip_cidr", "ip_is_private":
+				case "domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr", "ip_is_private":
 				default:
 					merge = false
 				}
@@ -165,7 +240,11 @@ func ruleMatch(r sbRule, sets map[string][]sbRule, host string, ips []netip.Addr
 	}
 	reason := strings.Join(reasons, " | ")
 	if reason == "" {
-		reason = "all"
+		if !destinationSet && !setRequired {
+			reason = "all"
+		} else {
+			reason = "none"
+		}
 	}
 	if invert {
 		reason = "invert(" + reason + ")"
@@ -225,11 +304,28 @@ func EvaluateSingBoxConfig(data []byte, configPath, host string, ips []netip.Add
 		}
 	}
 	host = normalizeHost(host)
+	domainHost := host
+	evalIPs := append([]netip.Addr(nil), ips...)
+	if addr, err := netip.ParseAddr(host); err == nil {
+		domainHost = ""
+		u := addr.Unmap()
+		present := false
+		for _, existing := range evalIPs {
+			if existing.Unmap() == u {
+				present = true
+				break
+			}
+		}
+		if !present {
+			evalIPs = append(evalIPs, u)
+		}
+	}
 	for i, r := range cfg.DNS.Rules {
-		if sbString(r, "action") != "" && sbString(r, "action") != "route" {
+		action := sbString(r, "action")
+		if action != "" && action != "route" && action != "reject" {
 			continue
 		}
-		yes, why, err := ruleMatch(r, sets, host, nil, 0)
+		yes, why, err := ruleMatch(r, sets, domainHost, nil, 0)
 		if err != nil {
 			m.Outbound = "unknown"
 			m.DNSMatcher = "unknown"
@@ -238,7 +334,11 @@ func EvaluateSingBoxConfig(data []byte, configPath, host string, ips []netip.Add
 		if yes {
 			m.DNSRuleIndex = i
 			m.DNSMatcher = why
-			m.DNSServerTag = sbString(r, "server")
+			if action == "reject" {
+				m.DNSServerTag = "reject"
+			} else {
+				m.DNSServerTag = sbString(r, "server")
+			}
 			break
 		}
 	}
@@ -256,7 +356,7 @@ func EvaluateSingBoxConfig(data []byte, configPath, host string, ips []netip.Add
 	}
 	for i, r := range cfg.Route.Rules {
 		action := sbString(r, "action")
-		if action != "" && action != "route" {
+		if action != "" && action != "route" && action != "reject" {
 			m.Notes = append(m.Notes, fmt.Sprintf("rule %d: %s", i, action))
 			continue
 		}
@@ -267,7 +367,7 @@ func EvaluateSingBoxConfig(data []byte, configPath, host string, ips []netip.Add
 		if action == "" && sbString(r, "outbound") == "" {
 			continue
 		}
-		yes, why, err := ruleMatch(r, sets, host, ips, 0)
+		yes, why, err := ruleMatch(r, sets, domainHost, evalIPs, 0)
 		if err != nil {
 			m.Outbound = "unknown"
 			m.RouteMatcher = "unknown"
@@ -276,7 +376,11 @@ func EvaluateSingBoxConfig(data []byte, configPath, host string, ips []netip.Add
 		if yes {
 			m.RouteRuleIndex = i
 			m.RouteMatcher = why
-			m.Outbound = sbString(r, "outbound")
+			if action == "reject" {
+				m.Outbound = "reject"
+			} else {
+				m.Outbound = sbString(r, "outbound")
+			}
 			break
 		}
 	}

@@ -4,14 +4,19 @@
 package failclosed
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"multi-tun/desktop/internal/vless/dsl"
 )
 
 // AnchorName is the pf anchor owned by the vpn-core helper. macOS evaluates
@@ -30,7 +35,8 @@ const MaxEntries = 4096
 const AddressTTL = 24 * time.Hour
 
 // Service is one fail-closed service: domain suffixes, exact hosts, fixed ranges,
-// and optional allowed tunnel identifiers (e.g. ["amnezia/us", "phantombot/us"]).
+// optional DSL predicate expression (`when`), and optional allowed tunnel
+// identifiers (e.g. ["amnezia/us", "phantombot/us"]).
 type Service struct {
 	Name    string   `json:"name"`
 	Domains []string `json:"domains,omitempty"`
@@ -39,6 +45,42 @@ type Service struct {
 	Hosts          []string `json:"hosts,omitempty"`
 	CIDRs          []string `json:"cidrs,omitempty"`
 	AllowedTunnels []string `json:"allowed_tunnels,omitempty"`
+	When           string   `json:"when,omitempty"`
+}
+
+// UnmarshalJSON decodes Service strictly (rejecting unknown fields) while
+// accepting either a DSL string or a native JSON AST object for `when`.
+func (s *Service) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Name           string          `json:"name"`
+		Domains        []string        `json:"domains,omitempty"`
+		Hosts          []string        `json:"hosts,omitempty"`
+		CIDRs          []string        `json:"cidrs,omitempty"`
+		AllowedTunnels []string        `json:"allowed_tunnels,omitempty"`
+		When           json.RawMessage `json:"when,omitempty"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing token in fail_closed service")
+	}
+	when, err := dsl.UnmarshalDSLString(raw.When)
+	if err != nil {
+		return err
+	}
+	*s = Service{
+		Name:           raw.Name,
+		Domains:        raw.Domains,
+		Hosts:          raw.Hosts,
+		CIDRs:          raw.CIDRs,
+		AllowedTunnels: raw.AllowedTunnels,
+		When:           when,
+	}
+	return nil
 }
 
 // Catalog is the built-in service catalog. Runtime configs may override or add
@@ -128,10 +170,11 @@ func ResolveWithConfig(enabled *bool, tunnelInterface string, allowedTunnels []s
 		case e.Service != nil:
 			svc = *e.Service
 			if base, ok := effCatalog[strings.TrimSpace(svc.Name)]; ok {
-				if len(svc.Domains) == 0 && len(svc.Hosts) == 0 && len(svc.CIDRs) == 0 {
+				if len(svc.Domains) == 0 && len(svc.Hosts) == 0 && len(svc.CIDRs) == 0 && strings.TrimSpace(svc.When) == "" {
 					svc.Domains = base.Domains
 					svc.Hosts = base.Hosts
 					svc.CIDRs = base.CIDRs
+					svc.When = base.When
 				}
 				if len(svc.AllowedTunnels) == 0 {
 					svc.AllowedTunnels = base.AllowedTunnels
@@ -188,6 +231,7 @@ func normalizeService(s Service) (Service, error) {
 	out := Service{
 		Name:           strings.TrimSpace(s.Name),
 		AllowedTunnels: normalizeAllowedTunnels(s.AllowedTunnels),
+		When:           strings.TrimSpace(s.When),
 	}
 	if !serviceNameRE.MatchString(out.Name) {
 		return Service{}, fmt.Errorf("service name %q must be 1-32 lowercase letters, digits or hyphens", s.Name)
@@ -223,8 +267,8 @@ func normalizeService(s Service) (Service, error) {
 			out.CIDRs = append(out.CIDRs, norm)
 		}
 	}
-	if len(out.Domains) == 0 && len(out.CIDRs) == 0 && len(out.Hosts) == 0 {
-		return Service{}, fmt.Errorf("service %q needs at least one domain, host or cidr", out.Name)
+	if len(out.Domains) == 0 && len(out.CIDRs) == 0 && len(out.Hosts) == 0 && out.When == "" {
+		return Service{}, fmt.Errorf("service %q needs at least one domain, host or cidr (or when expression)", out.Name)
 	}
 	return out, nil
 }

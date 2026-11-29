@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"multi-tun/desktop/internal/vless/dsl"
 )
 
 type TraceOptions struct {
@@ -55,6 +57,7 @@ type TraceReport struct {
 	ScutilError   string              `json:"scutil_error,omitempty"`
 	DNSResolution DNSResolutionResult `json:"dns_resolution"`
 	KernelRoute   *KernelRoute        `json:"kernel_route"`
+	DSLRule       *DSLTraceMatch      `json:"dsl_rule,omitempty"`
 	SingBoxRule   *SingBoxMatch       `json:"sing_box_rule"`
 	SingBoxError  string              `json:"sing_box_error,omitempty"`
 	HTTPProbe     *HTTPProbeResult    `json:"http_probe"`
@@ -235,6 +238,28 @@ func Trace(ctx context.Context, d Deps, opts TraceOptions) (TraceReport, error) 
 		r.DNSResolution.Error = clean(err.Error(), 512)
 		r.Verdict = "unhealthy"
 	}
+	// Collect active tunnel identifiers from active sessions for inTunnel(...) evaluation.
+	var activeTunnels []string
+	for _, s := range doctor.Sessions {
+		if s.State == "active" {
+			if s.Name != "" {
+				activeTunnels = append(activeTunnels, s.Name)
+				if s.ResolvedAlias != "" {
+					activeTunnels = append(activeTunnels, s.Name+"/"+s.ResolvedAlias)
+				}
+			}
+			if s.ProfileID != "" {
+				activeTunnels = append(activeTunnels, s.ProfileID)
+			}
+			if s.Profile != "" {
+				activeTunnels = append(activeTunnels, s.Profile)
+				if s.Name != "" && s.ResolvedAlias == "" && !strings.Contains(s.Profile, "/") {
+					activeTunnels = append(activeTunnels, s.Name+"/"+s.Profile)
+				}
+			}
+		}
+	}
+	evalCtx := dsl.EvalContext{Host: host, IPs: ips, ActiveTunnels: activeTunnels}
 	// Policy coverage is distinct from the live enforcement fact above.
 	for _, svc := range c.Policy.Services {
 		match := false
@@ -246,11 +271,23 @@ func Trace(ctx context.Context, d Deps, opts TraceOptions) (TraceReport, error) 
 		for _, cidr := range svc.CIDRs {
 			match = match || containsIP(ips, cidr)
 		}
+		if !match && strings.TrimSpace(svc.When) != "" {
+			if parsed, perr := dsl.Parse(svc.When); perr == nil {
+				if resolved, rerr := dsl.Resolve(parsed, c.Catalog); rerr == nil {
+					if ok, _ := resolved.Eval(evalCtx); ok {
+						match = true
+					}
+				}
+			}
+		}
 		if c.Policy.Enabled && match {
 			r.Guard.HostProtected = true
 			r.Guard.MatchedService = svc.Name
 			break
 		}
+	}
+	if c.EvalDSL != nil {
+		r.DSLRule = c.EvalDSL(host, ips, activeTunnels)
 	}
 	if len(r.DNSResolution.IPs) > 0 {
 		ip := primaryTraceIP(ips, r.DNSResolution.IPs[0])
@@ -331,6 +368,9 @@ func FormatTraceText(r TraceReport) string {
 		fmt.Fprintf(&b, "Kernel route: %s destination=%s gateway=%s interface=%s flags=%s %s\n", clean(k.TargetIP, 80), clean(k.Destination, 80), clean(k.Gateway, 80), clean(k.Interface, 32), clean(k.Flags, 160), clean(k.Error, 512))
 	} else {
 		b.WriteString("Kernel route: unavailable\n")
+	}
+	if m := r.DSLRule; m != nil {
+		fmt.Fprintf(&b, "DSL rule: source=%s id=%s action=%s outbound=%s dns=%s detail=%s\n", clean(m.MatchedSource, 80), clean(m.MatchedRuleID, 80), clean(m.Action, 40), clean(m.Outbound, 80), clean(m.DNSServer, 80), clean(m.MatchedDetail, 160))
 	}
 	if s := r.SingBoxRule; s != nil {
 		fmt.Fprintf(&b, "sing-box: config=%s TUN-excluded=%t cidr=%s DNS rule=%d %s server=%s address=%s detour=%s route rule=%d %s outbound=%s\n", clean(s.ConfigPath, 256), s.TUNExcluded, clean(s.TUNExcludeCIDR, 80), s.DNSRuleIndex, clean(s.DNSMatcher, 160), clean(s.DNSServerTag, 80), clean(s.DNSServerAddress, 160), clean(s.DNSDetour, 80), s.RouteRuleIndex, clean(s.RouteMatcher, 160), clean(s.Outbound, 80))

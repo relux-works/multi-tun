@@ -79,13 +79,13 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 	bypassSuffixes := cfg.NormalizedBypassSuffixes()
 	bypassExcludes := cfg.NormalizedBypassExcludes()
 	directRoutes := cfg.NormalizedRoutes()
+	activeIdents := append([]string(nil), options.TunnelIdent...)
+	if strings.TrimSpace(profile.ID) != "" {
+		activeIdents = append(activeIdents, strings.TrimSpace(profile.ID))
+	}
 	var guardBlockDomains, guardBlockCIDRs []string
 	if cfg.FailClosed != nil {
 		if fcPolicy, fcErr := cfg.FailClosedPolicy(); fcErr == nil && fcPolicy.Enabled {
-			activeIdents := append([]string(nil), options.TunnelIdent...)
-			if strings.TrimSpace(profile.ID) != "" {
-				activeIdents = append(activeIdents, strings.TrimSpace(profile.ID))
-			}
 			for _, svc := range fcPolicy.Services {
 				if len(svc.AllowedTunnels) == 0 {
 					continue
@@ -100,6 +100,10 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 				}
 			}
 		}
+	}
+	dslBundle, err := CompileConfigDSL(cfg, activeIdents, mode == config.RenderModeTun)
+	if err != nil {
+		return nil, err
 	}
 	useGuardBlock := len(guardBlockDomains) > 0 || len(guardBlockCIDRs) > 0
 	overlayDNS := normalizeOverlayDNS(options.OverlayDNS)
@@ -152,7 +156,7 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 		}
 	}
 	dnsServers := []any{dnsProxyServer}
-	if !useOverlayDNS || useBypassDNSRules || useUpstreamDirectDNS || useOverlayBypassDNSRules {
+	if !useOverlayDNS || useBypassDNSRules || useUpstreamDirectDNS || useOverlayBypassDNSRules || dslBundle.NeedsDirectDNS {
 		dnsServers = append([]any{
 			map[string]any{
 				"type":   "local",
@@ -182,12 +186,18 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 			"action":   "reject",
 		})
 	}
+	if len(dslBundle.GuardBlockDNSRules) > 0 {
+		dnsRules = append(dnsRules, dslBundle.GuardBlockDNSRules...)
+	}
 	if useBypassExcludeDNSRules {
 		dnsRules = append(dnsRules, map[string]any{
 			"rule_set": []string{"proxy-exceptions"},
 			"action":   "route",
 			"server":   "dns-proxy",
 		})
+	}
+	if len(dslBundle.GuardProxyDNSRules) > 0 {
+		dnsRules = append(dnsRules, dslBundle.GuardProxyDNSRules...)
 	}
 	if useOverlayDNS {
 		if useOverlayBypassDNSRules {
@@ -202,6 +212,9 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 			"action":        "route",
 			"server":        "dns-overlay",
 		})
+	}
+	if len(dslBundle.RoutingDNSRules) > 0 {
+		dnsRules = append(dnsRules, dslBundle.RoutingDNSRules...)
 	}
 	if useBypassDNSRules {
 		dnsRules = append(dnsRules, map[string]any{
@@ -253,6 +266,9 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 			"action":   "reject",
 		})
 	}
+	if len(dslBundle.GuardBlockRouteRules) > 0 {
+		routeRules = append(routeRules, dslBundle.GuardBlockRouteRules...)
+	}
 
 	if useBypassExcludes {
 		routeRuleSet = append([]any{
@@ -272,6 +288,9 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 			"outbound": "proxy",
 		})
 	}
+	if len(dslBundle.GuardProxyRouteRules) > 0 {
+		routeRules = append(routeRules, dslBundle.GuardProxyRouteRules...)
+	}
 
 	if useOverlayDNS {
 		domains := append(append([]string(nil), overlayDNS.Domains...), overlayDNS.BypassDomains...)
@@ -287,6 +306,10 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 			"action":   "route",
 			"outbound": "direct",
 		})
+	}
+
+	if len(dslBundle.RoutingRouteRules) > 0 {
+		routeRules = append(routeRules, dslBundle.RoutingRouteRules...)
 	}
 
 	if useBypassRules {
