@@ -231,10 +231,22 @@ func ParseSystemExtensionsList(output string) []NetworkExtensionInfo {
 		if out[i].Active != out[j].Active {
 			return out[i].Active
 		}
+		if out[i].Enabled != out[j].Enabled {
+			return out[i].Enabled
+		}
 		if out[i].BundleID != out[j].BundleID {
 			return out[i].BundleID < out[j].BundleID
 		}
-		return out[i].Version < out[j].Version
+		if out[i].Version != out[j].Version {
+			return out[i].Version < out[j].Version
+		}
+		if out[i].TeamID != out[j].TeamID {
+			return out[i].TeamID < out[j].TeamID
+		}
+		if out[i].State != out[j].State {
+			return out[i].State < out[j].State
+		}
+		return out[i].Name < out[j].Name
 	})
 	return out
 }
@@ -242,7 +254,7 @@ func ParseSystemExtensionsList(output string) []NetworkExtensionInfo {
 func classifyNetworkExtension(bundleID, name string) string {
 	low := strings.ToLower(bundleID + " " + name)
 	switch {
-	case strings.Contains(low, "adguard"):
+	case strings.Contains(low, "adguard") && !strings.Contains(low, "vpn"):
 		return "adguard"
 	case strings.Contains(low, "cisco.anyconnect") || strings.Contains(low, "anyconnect"):
 		return "cisco"
@@ -259,26 +271,81 @@ func classifyNetworkExtension(bundleID, name string) string {
 
 // ParseScutilProxy extracts PAC activation status and a sanitized PAC URL
 // (stripping userinfo, query string, and fragment) from `scutil --proxy`.
+// Top-level settings take precedence over nested __SCOPED__ blocks so scoped
+// interfaces with ProxyAutoConfigEnable=0 never clobber an active top-level PAC.
 func ParseScutilProxy(output string) (pacEnabled bool, pacURL string) {
+	type blockState struct {
+		depth   int
+		enabled bool
+		url     string
+	}
+	var (
+		depth        int
+		topEnabled   bool
+		topURL       string
+		scopedEnable bool
+		scopedURL    string
+		stack        = []blockState{{depth: 0}}
+	)
+	recordBlock := func(b blockState) {
+		if !b.enabled {
+			return
+		}
+		if b.depth <= 1 {
+			topEnabled = true
+			if b.url != "" {
+				topURL = b.url
+			}
+		} else if !scopedEnable {
+			scopedEnable = true
+			scopedURL = b.url
+		}
+	}
 	for _, rawLine := range strings.Split(output, "\n") {
 		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.HasSuffix(line, "{") {
+			depth++
+			stack = append(stack, blockState{depth: depth})
+			continue
+		}
+		if line == "}" || strings.HasPrefix(line, "}") {
+			if len(stack) > 1 {
+				top := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				recordBlock(top)
+			}
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
 		k, v, ok := strings.Cut(line, ":")
 		if !ok {
 			continue
 		}
 		key := strings.TrimSpace(k)
 		val := strings.TrimSpace(v)
+		cur := &stack[len(stack)-1]
 		switch key {
 		case "ProxyAutoConfigEnable":
-			pacEnabled = val == "1" || strings.EqualFold(val, "true")
+			cur.enabled = val == "1" || strings.EqualFold(val, "true")
 		case "ProxyAutoConfigURLString":
-			pacURL = sanitizeProxyURL(val)
+			cur.url = sanitizeProxyURL(val)
 		}
 	}
-	if !pacEnabled {
-		pacURL = ""
+	for i := len(stack) - 1; i >= 0; i-- {
+		recordBlock(stack[i])
 	}
-	return pacEnabled, pacURL
+	if topEnabled {
+		return true, topURL
+	}
+	if scopedEnable {
+		return true, scopedURL
+	}
+	return false, ""
 }
 
 func sanitizeProxyURL(raw string) string {
@@ -287,8 +354,11 @@ func sanitizeProxyURL(raw string) string {
 		return ""
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return clean(raw, 160)
+	if err != nil || u.Host == "" {
+		return "(redacted)"
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return "(redacted)"
 	}
 	u.User = nil
 	u.RawQuery = ""
@@ -388,6 +458,7 @@ func ParseAdGuardPreferencesXML(raw []byte) (AdGuardPrefsSnapshot, error) {
 	}
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	rootDictFound := false
+	seenPlist := false
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -396,10 +467,19 @@ func ParseAdGuardPreferencesXML(raw []byte) (AdGuardPrefsSnapshot, error) {
 			}
 			return AdGuardPrefsSnapshot{}, fmt.Errorf("parse adguard preferences xml: %w", err)
 		}
-		if se, ok := tok.(xml.StartElement); ok && se.Name.Local == "dict" {
+		se, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		if !seenPlist && se.Name.Local == "plist" {
+			seenPlist = true
+			continue
+		}
+		if se.Name.Local == "dict" {
 			rootDictFound = true
 			break
 		}
+		return AdGuardPrefsSnapshot{}, fmt.Errorf("unexpected root element <%s> in adguard preferences xml", clean(se.Name.Local, 32))
 	}
 	if !rootDictFound {
 		return AdGuardPrefsSnapshot{}, fmt.Errorf("missing root dict in adguard preferences xml")
@@ -434,41 +514,53 @@ func ParseAdGuardPreferencesXML(raw []byte) (AdGuardPrefsSnapshot, error) {
 		}
 		switch keyName {
 		case "FilteringEnabled":
-			v, err := readPlistBool(dec, valStart)
+			v, valid, err := readPlistBool(dec, valStart)
 			if err != nil {
 				return AdGuardPrefsSnapshot{}, err
 			}
-			snap.FilteringEnabled = v
+			if valid {
+				snap.FilteringEnabled = v
+			}
 		case "NetworkServiceType":
-			v, err := readPlistInt(dec, valStart)
+			v, valid, err := readPlistInt(dec, valStart)
 			if err != nil {
 				return AdGuardPrefsSnapshot{}, err
 			}
-			snap.NetworkServiceType = v
+			if valid {
+				snap.NetworkServiceType = v
+			}
 		case "StealthEnabled":
-			v, err := readPlistBool(dec, valStart)
+			v, valid, err := readPlistBool(dec, valStart)
 			if err != nil {
 				return AdGuardPrefsSnapshot{}, err
 			}
-			snap.StealthEnabled = v
+			if valid {
+				snap.StealthEnabled = v
+			}
 		case "StealthStripUrl":
-			v, err := readPlistBool(dec, valStart)
+			v, valid, err := readPlistBool(dec, valStart)
 			if err != nil {
 				return AdGuardPrefsSnapshot{}, err
 			}
-			snap.StealthStripURL = v
+			if valid {
+				snap.StealthStripURL = v
+			}
 		case "DnsProxyEnabled":
-			v, err := readPlistBool(dec, valStart)
+			v, valid, err := readPlistBool(dec, valStart)
 			if err != nil {
 				return AdGuardPrefsSnapshot{}, err
 			}
-			dnsProxyEnabled = &v
+			if valid {
+				dnsProxyEnabled = &v
+			}
 		case "DnsFilteringEnabled":
-			v, err := readPlistBool(dec, valStart)
+			v, valid, err := readPlistBool(dec, valStart)
 			if err != nil {
 				return AdGuardPrefsSnapshot{}, err
 			}
-			dnsFilteringEnabled = &v
+			if valid {
+				dnsFilteringEnabled = &v
+			}
 		case "DnsProxyActiveProtocols":
 			m, err := readPlistStringIntMap(dec, valStart)
 			if err != nil {
@@ -533,33 +625,33 @@ func nextPlistChildStart(dec *xml.Decoder) (xml.StartElement, bool, error) {
 	}
 }
 
-func readPlistBool(dec *xml.Decoder, start xml.StartElement) (bool, error) {
+func readPlistBool(dec *xml.Decoder, start xml.StartElement) (bool, bool, error) {
 	switch start.Name.Local {
 	case "true":
-		return true, dec.Skip()
+		return true, true, dec.Skip()
 	case "false":
-		return false, dec.Skip()
+		return false, true, dec.Skip()
 	case "integer":
-		v, err := readPlistInt(dec, start)
-		return v != 0, err
+		v, ok, err := readPlistInt(dec, start)
+		return v != 0, ok, err
 	default:
-		return false, dec.Skip()
+		return false, false, dec.Skip()
 	}
 }
 
-func readPlistInt(dec *xml.Decoder, start xml.StartElement) (int, error) {
+func readPlistInt(dec *xml.Decoder, start xml.StartElement) (int, bool, error) {
 	if start.Name.Local != "integer" {
-		return 0, dec.Skip()
+		return 0, false, dec.Skip()
 	}
 	var s string
 	if err := dec.DecodeElement(&s, &start); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	v, err := strconv.Atoi(strings.TrimSpace(s))
 	if err != nil {
-		return 0, nil
+		return 0, false, nil
 	}
-	return v, nil
+	return v, true, nil
 }
 
 func readPlistString(dec *xml.Decoder, start xml.StartElement) (string, error) {
@@ -628,12 +720,14 @@ func readPlistStringIntMap(dec *xml.Decoder, start xml.StartElement) (map[string
 			return nil, io.ErrUnexpectedEOF
 		}
 		if valStart.Name.Local == "integer" {
-			v, err := readPlistInt(dec, valStart)
+			v, valid, err := readPlistInt(dec, valStart)
 			if err != nil {
 				return nil, err
 			}
-			if ck := clean(k, 64); ck != "" {
-				out[ck] = v
+			if valid {
+				if ck := clean(k, 64); ck != "" {
+					out[ck] = v
+				}
 			}
 		} else if err := dec.Skip(); err != nil {
 			return nil, err
@@ -695,17 +789,21 @@ func readPlistFilteredApps(dec *xml.Decoder, start xml.StartElement) ([]AdGuardF
 			}
 			switch k {
 			case "enabled":
-				v, err := readPlistBool(dec, vStart)
+				v, valid, err := readPlistBool(dec, vStart)
 				if err != nil {
 					return nil, err
 				}
-				enabledVal = &v
+				if valid {
+					enabledVal = &v
+				}
 			case "isEnabled":
-				v, err := readPlistBool(dec, vStart)
+				v, valid, err := readPlistBool(dec, vStart)
 				if err != nil {
 					return nil, err
 				}
-				isEnabledVal = &v
+				if valid {
+					isEnabledVal = &v
+				}
 			case "bundleId":
 				s, err := readPlistString(dec, vStart)
 				if err != nil {
@@ -779,37 +877,60 @@ func DetectFilteredProtectedApps(apps []AdGuardFilteredApp, extraAgentTargets []
 		candidates = append(candidates, app.ProcessNames...)
 		candidates = append(candidates, app.BundleIDs...)
 		for _, raw := range candidates {
-			norm := strings.ToLower(strings.TrimSpace(filepath.Base(raw)))
-			full := strings.ToLower(strings.TrimSpace(raw))
+			cleaned := clean(raw, 120)
+			if cleaned == "" {
+				continue
+			}
+			norm := strings.ToLower(strings.TrimSpace(filepath.Base(cleaned)))
+			full := strings.ToLower(strings.TrimSpace(cleaned))
 			if norm == "" {
 				continue
 			}
 			if _, ok := tunnelSet[norm]; ok {
-				seenTunnel[raw] = true
+				seenTunnel[cleaned] = true
 				continue
 			}
 			if _, ok := tunnelSet[full]; ok {
-				seenTunnel[raw] = true
+				seenTunnel[cleaned] = true
 				continue
 			}
 			if _, ok := agentSet[norm]; ok {
-				seenAgent[raw] = true
+				seenAgent[cleaned] = true
 				continue
 			}
 			if _, ok := agentSet[full]; ok {
-				seenAgent[raw] = true
+				seenAgent[cleaned] = true
 			}
 		}
 	}
 	for k := range seenTunnel {
-		tunnelHits = append(tunnelHits, clean(k, 120))
+		tunnelHits = append(tunnelHits, k)
 	}
 	for k := range seenAgent {
-		agentHits = append(agentHits, clean(k, 120))
+		agentHits = append(agentHits, k)
 	}
 	sort.Strings(tunnelHits)
 	sort.Strings(agentHits)
 	return tunnelHits, agentHits
+}
+
+func adguardFiltersSafari(apps []AdGuardFilteredApp) bool {
+	sawSafari := false
+	for _, app := range apps {
+		for _, bid := range app.BundleIDs {
+			low := strings.ToLower(strings.TrimSpace(bid))
+			if low == "com.apple.safari" || low == "com.apple.safaritechnologypreview" {
+				sawSafari = true
+				if app.Enabled {
+					return true
+				}
+			}
+		}
+	}
+	if sawSafari {
+		return false
+	}
+	return true
 }
 
 // DetectSafariDoubleFiltering reports whether AdGuard for Safari processes are
@@ -868,7 +989,11 @@ func EvaluateCoexistence(snap CoexistenceSnapshot) CoexistenceHealth {
 			}
 		}
 	}
-	safariRunning, doubleFiltering := DetectSafariDoubleFiltering(adguardNEActive, snap.AdGuardPrefs.FilteringEnabled, snap.ProcessCommandsRaw)
+	safariRunning, doubleFiltering := DetectSafariDoubleFiltering(
+		adguardNEActive,
+		snap.AdGuardPrefs.FilteringEnabled && adguardFiltersSafari(snap.AdGuardPrefs.FilteredApps),
+		snap.ProcessCommandsRaw,
+	)
 	if safariRunning {
 		adguardInstalled = true
 	}
@@ -878,7 +1003,7 @@ func EvaluateCoexistence(snap CoexistenceSnapshot) CoexistenceHealth {
 	}
 
 	mode := "unknown"
-	if snap.AdGuardPrefs.Present {
+	if snap.AdGuardPrefs.Present && snap.AdGuardPrefsError == "" {
 		switch snap.AdGuardPrefs.NetworkServiceType {
 		case 0:
 			mode = "network_extension"
@@ -953,7 +1078,8 @@ func EvaluateCoexistence(snap CoexistenceSnapshot) CoexistenceHealth {
 	if len(tunnelHits) > 0 {
 		sev := "fail"
 		detail := fmt.Sprintf("AdGuard FilteringProcesses includes tunnel binary(s): %s", strings.Join(tunnelHits, ", "))
-		if !adguardNEActive && !snap.AdGuardPrefs.FilteringEnabled {
+		activelyFiltering := snap.AdGuardPrefs.FilteringEnabled && (adguardNEActive || snap.AdGuardPrefs.NetworkServiceType != 0)
+		if !activelyFiltering {
 			sev = "warn"
 			detail += " (AdGuard protection currently inactive)"
 		}

@@ -214,7 +214,7 @@ func Trace(ctx context.Context, d Deps, opts TraceOptions) (TraceReport, error) 
 	}
 	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
-	doctor, c, snap := collect(ctx, d)
+	doctor, c, snap := collect(ctx, d, false)
 	r := TraceReport{Timestamp: doctor.Timestamp, Host: host, ProbeURL: target, Verdict: doctor.Verdict, VPNCore: doctor.VPNCore, Interfaces: doctor.Interfaces, Guard: TraceGuardResult{GuardHealth: doctor.Guard}, ScutilDNS: MatchResolverForHost(snap, host), ScutilError: doctor.DNS.Error}
 	start := d.now()
 	var ips []netip.Addr

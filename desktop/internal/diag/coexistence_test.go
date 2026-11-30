@@ -134,6 +134,34 @@ func TestParseScutilProxy(t *testing.T) {
 	if enabled || u != "" {
 		t.Fatalf("expected disabled PAC with empty URL, got enabled=%t url=%q", enabled, u)
 	}
+
+	// Top-level PAC enabled must not be clobbered by nested __SCOPED__ ProxyAutoConfigEnable : 0.
+	scopedRaw := `<dictionary> {
+  ProxyAutoConfigEnable : 1
+  ProxyAutoConfigURLString : https://pac.corp.example.test/top.pac?tok=secret
+  __SCOPED__ : <dictionary> {
+    en0 : <dictionary> {
+      ProxyAutoConfigEnable : 0
+    }
+  }
+}`
+	enabled, u = ParseScutilProxy(scopedRaw)
+	if !enabled || u != "https://pac.corp.example.test/top.pac" {
+		t.Fatalf("nested __SCOPED__ clobbered top-level PAC: enabled=%t url=%q", enabled, u)
+	}
+
+	// Non-HTTP(S) / malformed PAC URLs must be strictly redacted, never echoed raw.
+	for _, bad := range []string{
+		"file:///Users/private/proxy.pac?token=secret",
+		"data:text/javascript,alert('secret')",
+		"pac.example.test/proxy.pac?token=secret",
+		"http://user:pass@bad host:99999/proxy.pac?token=secret",
+	} {
+		en, redacted := ParseScutilProxy("ProxyAutoConfigEnable : 1\nProxyAutoConfigURLString : " + bad + "\n")
+		if !en || redacted != "(redacted)" || strings.Contains(redacted, "secret") || strings.Contains(redacted, "private") {
+			t.Fatalf("bad PAC URL not redacted (%q): enabled=%t got=%q", bad, en, redacted)
+		}
+	}
 }
 
 func TestParseAdGuardPreferencesXML(t *testing.T) {
@@ -172,6 +200,26 @@ func TestParseAdGuardPreferencesXML(t *testing.T) {
 	}
 	if _, err := ParseAdGuardPreferencesXML([]byte(`<plist><string>not-a-dict</string></plist>`)); err == nil {
 		t.Fatal("expected error when root dict missing")
+	}
+	if _, err := ParseAdGuardPreferencesXML([]byte(`<plist><array><dict><key>FilteringEnabled</key><true/></dict></array></plist>`)); err == nil {
+		t.Fatal("expected error when <dict> is nested inside <array> instead of root <plist>")
+	}
+	weirdXML := `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>DnsProxyEnabled</key><string>not-a-bool</string>
+  <key>DnsFilteringEnabled</key><data>Zm9v</data>
+  <key>NetworkServiceType</key><integer>bad</integer>
+  <key>DnsProxyActiveProtocols</key><dict><key>10001</key><integer>notanint</integer></dict>
+</dict></plist>`
+	weirdSnap, err := ParseAdGuardPreferencesXML([]byte(weirdXML))
+	if err != nil {
+		t.Fatalf("unexpected error on weird plist tags: %v", err)
+	}
+	if weirdSnap.DNSFilteringEnabled != nil {
+		t.Fatalf("unexpected non-nil DnsFilteringEnabled on non-bool tag: %v", *weirdSnap.DNSFilteringEnabled)
+	}
+	if len(weirdSnap.DNSProxyActiveProtocols) != 0 {
+		t.Fatalf("invalid int inserted into DNSProxyActiveProtocols: %+v", weirdSnap.DNSProxyActiveProtocols)
 	}
 
 	// Real AdGuard 2.20+ uses DnsProxyEnabled; ensure both false and true are parsed
@@ -420,20 +468,99 @@ func TestEvaluateCoexistenceScenarios(t *testing.T) {
 		}
 	})
 
-	t.Run("tunnel-binary-filtered-warns-when-adguard-inactive", func(t *testing.T) {
+	t.Run("tunnel-binary-filtered-warns-when-adguard-paused-with-active-ne", func(t *testing.T) {
 		h := EvaluateCoexistence(CoexistenceSnapshot{
 			Available:           true,
-			SystemExtensionsRaw: "0 extension(s)\n",
+			SystemExtensionsRaw: sampleSysExtOutput,
 			AdGuardPrefs: AdGuardPrefsSnapshot{
-				Present:          true,
-				FilteringEnabled: false,
+				Present:            true,
+				FilteringEnabled:   false,
+				NetworkServiceType: 0,
 				FilteredApps: []AdGuardFilteredApp{
 					{Enabled: true, ProcessNames: []string{"openconnect"}},
 				},
 			},
 		})
 		if len(h.Findings) != 1 || h.Findings[0].Severity != "warn" {
-			t.Fatalf("expected warn when AdGuard inactive, got %+v", h.Findings)
+			t.Fatalf("expected warn when AdGuard filtering is paused, got %+v", h.Findings)
+		}
+	})
+
+	t.Run("adguard-vpn-not-misclassified-as-content-filter", func(t *testing.T) {
+		vpnExt := "--- com.apple.system_extension.network_extension\n*\t*\tTC3Q7MAJXF\tcom.adguard.mac.vpn.network-extension (2.0/1)\tAdGuard VPN Network Extension\t[activated enabled]\n"
+		h := EvaluateCoexistence(CoexistenceSnapshot{
+			Available:           true,
+			SystemExtensionsRaw: vpnExt,
+			ScutilProxyRaw:      "ProxyAutoConfigEnable : 1\nProxyAutoConfigURLString : http://pac.example.test/proxy.pac\n",
+		})
+		if len(h.NetworkExtensions) != 1 || h.NetworkExtensions[0].Kind != "vpn" {
+			t.Fatalf("expected AdGuard VPN classified as vpn, got %+v", h.NetworkExtensions)
+		}
+		if h.AdGuard != nil || len(h.Findings) != 0 {
+			t.Fatalf("AdGuard VPN should not trigger AdGuard content-filter findings: %+v", h)
+		}
+	})
+
+	t.Run("prefs-parse-error-reports-unknown-mode", func(t *testing.T) {
+		h := EvaluateCoexistence(CoexistenceSnapshot{
+			Available:           true,
+			SystemExtensionsRaw: sampleSysExtOutput,
+			AdGuardPrefs:        AdGuardPrefsSnapshot{Present: true},
+			AdGuardPrefsError:   "adguard preferences plist could not be parsed",
+		})
+		if h.AdGuard == nil || h.AdGuard.NetworkServiceMode != "unknown" {
+			t.Fatalf("expected mode=unknown on prefs error, got %+v", h.AdGuard)
+		}
+	})
+
+	t.Run("safari-unchecked-in-adguard-suppresses-double-filtering", func(t *testing.T) {
+		h := EvaluateCoexistence(CoexistenceSnapshot{
+			Available:           true,
+			SystemExtensionsRaw: sampleSysExtOutput,
+			ProcessCommandsRaw:  "/Applications/AdGuard for Safari.app/Contents/MacOS/AdGuard for Safari\n",
+			AdGuardPrefs: AdGuardPrefsSnapshot{
+				Present:          true,
+				FilteringEnabled: true,
+				FilteredApps: []AdGuardFilteredApp{
+					{Enabled: false, BundleIDs: []string{"com.apple.Safari"}},
+				},
+			},
+		})
+		if h.AdGuard == nil || !h.AdGuard.SafariExtensionRunning || h.AdGuard.SafariDoubleFiltering {
+			t.Fatalf("expected SafariDoubleFiltering=false when Safari is unchecked, got %+v", h.AdGuard)
+		}
+	})
+
+	t.Run("trace-does-not-invoke-coexistence", func(t *testing.T) {
+		d := healthyDeps()
+		coexCalls := 0
+		d.Coexistence = func(context.Context) CoexistenceHealth {
+			coexCalls++
+			return CoexistenceHealth{
+				Available: true,
+				Findings: []CoexistenceFinding{
+					{Code: FindingAdGuardTunnelBinaryFiltered, Severity: "fail", Detail: "filtered"},
+				},
+			}
+		}
+		d.ResolveIP = func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("198.51.100.1")}, nil
+		}
+		d.RouteGet = func(context.Context, string) (string, error) {
+			return "destination: default\ngateway: 192.0.2.1\ninterface: en0\n", nil
+		}
+		d.ReadFile = func(string) ([]byte, error) {
+			return []byte(`{"dns":{"final":"local"},"route":{"final":"proxy"}}`), nil
+		}
+		tr, err := Trace(context.Background(), d, TraceOptions{Host: "example.test", SkipHTTP: true})
+		if err != nil {
+			t.Fatalf("Trace failed: %v", err)
+		}
+		if coexCalls != 0 {
+			t.Fatalf("Trace must not invoke Coexistence collector, called %d times", coexCalls)
+		}
+		if tr.Verdict != "ok" {
+			t.Fatalf("Coexistence findings must not corrupt Trace verdict: %+v", tr)
 		}
 	})
 }

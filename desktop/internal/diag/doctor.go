@@ -170,7 +170,7 @@ func clean(s string, max int) string {
 	}
 	return strings.TrimSpace(b.String())
 }
-func collect(ctx context.Context, d Deps) (DoctorReport, Configuration, ScutilDNSSnapshot) {
+func collect(ctx context.Context, d Deps, includeCoexistence bool) (DoctorReport, Configuration, ScutilDNSSnapshot) {
 	r := DoctorReport{Timestamp: d.now().UTC().Format(time.RFC3339), Verdict: "ok", Healthy: true}
 	c := Configuration{}
 	if d.Configuration != nil {
@@ -317,7 +317,7 @@ func collect(ctx context.Context, d Deps) (DoctorReport, Configuration, ScutilDN
 		}
 		check("auth "+a.Server, status, a.Detail)
 	}
-	if d.Coexistence != nil {
+	if includeCoexistence && d.Coexistence != nil {
 		coex := d.Coexistence(ctx)
 		if coex.Available {
 			r.Coexistence = &coex
@@ -347,7 +347,7 @@ func collect(ctx context.Context, d Deps) (DoctorReport, Configuration, ScutilDN
 	}
 	return r, c, snap
 }
-func Doctor(ctx context.Context, d Deps) DoctorReport { r, _, _ := collect(ctx, d); return r }
+func Doctor(ctx context.Context, d Deps) DoctorReport { r, _, _ := collect(ctx, d, true); return r }
 func FormatDoctorText(r DoctorReport) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Doctor: %s (%s)\n", clean(r.Verdict, 40), clean(r.Timestamp, 80))

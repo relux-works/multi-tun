@@ -68,17 +68,24 @@ func collectCoexistenceWithIO(
 	}
 	snap := diag.CoexistenceSnapshot{Available: true}
 
-	if out, err := hio.runCommand(ctx, "/usr/bin/systemextensionsctl", "list"); err != nil {
+	runCmd := func(name string, args ...string) ([]byte, error) {
+		if hio.runCommand == nil {
+			return nil, os.ErrInvalid
+		}
+		return hio.runCommand(ctx, name, args...)
+	}
+
+	if out, err := runCmd("/usr/bin/systemextensionsctl", "list"); err != nil {
 		snap.SystemExtensionsError = "systemextensionsctl unavailable"
 	} else {
 		snap.SystemExtensionsRaw = string(out)
 	}
 
-	if out, err := hio.runCommand(ctx, "/usr/sbin/scutil", "--proxy"); err == nil {
+	if out, err := runCmd("/usr/sbin/scutil", "--proxy"); err == nil {
 		snap.ScutilProxyRaw = string(out)
 	}
 
-	if out, err := hio.runCommand(ctx, "/bin/ps", "-eo", "comm"); err == nil {
+	if out, err := runCmd("/bin/ps", "-eo", "comm"); err == nil {
 		snap.ProcessCommandsRaw = string(out)
 	}
 
@@ -96,7 +103,7 @@ func collectCoexistenceWithIO(
 		if home, err := hio.homeDir(); err == nil && home != "" {
 			plistPath := filepath.Join(home, "Library", "Preferences", "com.adguard.mac.adguard.plist")
 			if isRegularFile(hio.statFile, plistPath) {
-				if out, err := hio.runCommand(ctx, "/usr/bin/plutil", "-convert", "xml1", "-o", "-", plistPath); err != nil {
+				if out, err := runCmd("/usr/bin/plutil", "-convert", "xml1", "-o", "-", plistPath); err != nil {
 					snap.AdGuardPrefs.Present = true
 					snap.AdGuardPrefsError = "adguard preferences plist could not be converted"
 				} else if prefs, parseErr := diag.ParseAdGuardPreferencesXML(out); parseErr != nil {
@@ -114,8 +121,7 @@ func collectCoexistenceWithIO(
 				"dns-filters", "agflm_dns.db",
 			)
 			if isRegularFile(hio.statFile, dnsDBPath) {
-				if out, err := hio.runCommand(
-					ctx,
+				if out, err := runCmd(
 					"/usr/bin/sqlite3",
 					"-readonly",
 					dnsDBPath,
@@ -239,6 +245,9 @@ func probeCoexistenceDNS(
 		go func() {
 			defer wg.Done()
 			for j := range jobs {
+				if pctx.Err() != nil {
+					return
+				}
 				addrs, err := resolveIP(pctx, j.domain)
 				mu.Lock()
 				if j.isCanary {
