@@ -8,11 +8,11 @@ import (
 	"path/filepath"
 	"testing"
 
-	"multi-tun/desktop/internal/core/failclosed"
-	"multi-tun/desktop/internal/core/vpncore"
-	"multi-tun/desktop/internal/diag"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/diag"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
 )
 
 func TestRenderCompilesCompositeDSLRulesToNativeSingBoxAndParity(t *testing.T) {

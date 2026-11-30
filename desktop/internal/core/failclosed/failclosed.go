@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"multi-tun/desktop/internal/vless/dsl"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
 
 // AnchorName is the pf anchor owned by the vpn-core helper. macOS evaluates

@@ -9,10 +9,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-REPO_URL="${MULTI_TUN_REPO_URL:-https://github.com/relux-works/multi-tun.git}"
-BRANCH="${MULTI_TUN_BRANCH:-main}"
-CHECKOUT_DIR="${MULTI_TUN_CHECKOUT_DIR:-$HOME/src/multi-tun}"
-CONFIG_BUNDLE="${MULTI_TUN_CONFIG_BUNDLE:-}"
+REPO_URL="${WAVE_TUN_REPO_URL:-${MULTI_TUN_REPO_URL:-https://github.com/relux-works/wave-tun.git}}"
+BRANCH="${WAVE_TUN_BRANCH:-${MULTI_TUN_BRANCH:-main}}"
+CHECKOUT_DIR="${WAVE_TUN_CHECKOUT_DIR:-${MULTI_TUN_CHECKOUT_DIR:-$HOME/src/wave-tun}}"
+CONFIG_BUNDLE="${WAVE_TUN_CONFIG_BUNDLE:-${MULTI_TUN_CONFIG_BUNDLE:-}}"
 
 DRY_RUN=0
 SKIP_CONFIG=0
@@ -27,20 +27,20 @@ usage() {
   cat <<'EOF'
 Usage: deploy-multi-tun.sh [options]
 
-Install or update the multi-tun macOS toolchain from git, then optionally apply
+Install or update the WaveTun (wave-tun) macOS toolchain from git, then optionally apply
 an adjacent local config bundle.
 
 Options:
-  --repo-url URL          Git remote to clone from or fetch (default: origin repo)
+  --repo-url URL          Git remote to clone from or fetch (default: https://github.com/relux-works/wave-tun.git)
   --branch NAME          Branch to checkout/update (default: main)
-  --checkout-dir PATH    Destination checkout (default: ~/src/multi-tun)
-  --config-bundle PATH   Directory with tun-wave/vless-tun/openconnect-tun configs
+  --checkout-dir PATH    Destination checkout (default: ~/src/wave-tun)
+  --config-bundle PATH   Directory with wave-tun/tun-wave/vless-tun/openconnect-tun configs
   --skip-config          Do not copy local tunnel configs
   --skip-pull            Do not fetch/pull an existing checkout
   --allow-dirty          Allow update when checkout has local changes
   --keep-legacy-config   Keep old ~/.config/multi-tun directory if it exists
   --skip-vpn-core        Do not run vpn-core install after setup
-  --refresh-vless        Run vless-tun refresh/render after config installation
+  --refresh-vless        Run wave-tun refresh/render after config installation
   --setup-arg VALUE      Forward one argument to scripts/setup.sh; may repeat
   --dry-run              Print planned actions without changing the machine
   -h, --help             Show this help
@@ -52,7 +52,7 @@ Default config bundle discovery:
 
 Expected bundle layout:
   config/
-    tun-wave/config.json (or vless-tun/config.json)
+    wave-tun/config.json (or tun-wave/config.json / vless-tun/config.json)
     openconnect-tun/config.json
 
 Config files may use these placeholders; they are expanded during install:
@@ -363,6 +363,7 @@ install_configs() {
 
   log "Applying config bundle: $CONFIG_BUNDLE"
   local config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+  render_and_install_config "$CONFIG_BUNDLE/wave-tun/config.json" "$config_home/wave-tun/config.json"
   render_and_install_config "$CONFIG_BUNDLE/tun-wave/config.json" "$config_home/tun-wave/config.json"
   render_and_install_config "$CONFIG_BUNDLE/vless-tun/config.json" "$config_home/vless-tun/config.json"
   render_and_install_config "$CONFIG_BUNDLE/openconnect-tun/config.json" "$config_home/openconnect-tun/config.json"
@@ -417,21 +418,22 @@ verify_tool() {
 }
 
 verify_install() {
+  verify_tool wave-tun
+  verify_tool wave-tun-configurator
   verify_tool tun-wave
   verify_tool vless-tun
-  verify_tool openconnect-tun
   verify_tool vpn-core
   verify_tool dump
 
   if [[ "$REFRESH_VLESS" == "1" ]]; then
-    run vless-tun refresh
-    run vless-tun render
+    run wave-tun refresh
+    run wave-tun render
   fi
 }
 
 print_summary() {
   log
-  log "multi-tun deploy finished."
+  log "WaveTun (wave-tun) deploy finished."
   log "Checkout: $CHECKOUT_DIR"
   if [[ -d "$CHECKOUT_DIR/.git" ]]; then
     log "Revision: $(git -C "$CHECKOUT_DIR" rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
@@ -441,11 +443,10 @@ print_summary() {
   fi
   log
   log "Useful checks:"
-  log "  tun-wave status"
-  log "  tun-wave list"
-  log "  vless-tun status"
-  log "  vless-tun list"
-  log "  openconnect-tun status"
+  log "  wave-tun status"
+  log "  wave-tun doctor"
+  log "  wave-tun list"
+  log "  wave-tun-configurator validate --strict"
   log "  vpn-core status"
 }
 

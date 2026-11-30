@@ -7,8 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 
-	"multi-tun/desktop/internal/anyconnect/openconnect"
-	"multi-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnect"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 )
 
 var inspectPrivilegedHelperOpenConnectCLI = openconnect.InspectPrivilegedHelper

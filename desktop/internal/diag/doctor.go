@@ -11,9 +11,9 @@ import (
 	"time"
 	"unicode"
 
-	"multi-tun/desktop/internal/core/failclosed"
-	"multi-tun/desktop/internal/core/vpncore"
-	"multi-tun/desktop/internal/vless/dsl"
+	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
 
 type VPNCoreHealth struct {
@@ -106,7 +106,7 @@ type DoctorReport struct {
 	Checks      []DoctorCheck      `json:"checks"`
 }
 
-// DSLTraceMatch summarizes the in-process DSL rule evaluation for tun-wave trace.
+// DSLTraceMatch summarizes the in-process DSL rule evaluation for wave-tun trace.
 type DSLTraceMatch struct {
 	Action        string            `json:"action"`
 	Outbound      string            `json:"outbound"`
@@ -241,7 +241,7 @@ func collect(ctx context.Context, d Deps, includeCoexistence bool) (DoctorReport
 		in.Role = "system"
 		for _, s := range r.Sessions {
 			if s.State == "active" && s.Interface == in.Name {
-				in.Role = "tun-wave"
+				in.Role = "wave-tun"
 				if s.Kind == "openconnect" {
 					in.Role = "openconnect"
 				}

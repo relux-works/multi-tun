@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
 )
 
 func withLaunchdLiveness(t *testing.T, output string, printErr error) {

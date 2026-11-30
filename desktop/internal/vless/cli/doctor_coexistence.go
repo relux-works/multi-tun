@@ -13,9 +13,9 @@ import (
 	"sync"
 	"time"
 
-	"multi-tun/desktop/internal/diag"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/session"
+	"github.com/relux-works/wave-tun/desktop/internal/diag"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
 )
 
 const (

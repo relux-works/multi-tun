@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"multi-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 )
 
 type PrivilegedHelperConfig = vpncore.ServiceConfig

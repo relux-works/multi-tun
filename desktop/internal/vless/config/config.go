@@ -13,22 +13,24 @@ import (
 	"strings"
 	"unicode"
 
-	"multi-tun/desktop/internal/anyconnect/openconnectcfg"
-	"multi-tun/desktop/internal/core/failclosed"
-	"multi-tun/desktop/internal/vless/dsl"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcfg"
+	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
 
 const legacyRepoConfigPath = "configs/local.json"
 
 const (
-	SourceModeProxy        = "proxy"
-	SourceModeDirect       = "direct"
-	SourceModeAmnezia      = "amnezia"
-	SourceModeOpenConnect  = "openconnect"
-	CanonicalConfigDirName = "tun-wave"
-	LegacyConfigDirName    = "vless-tun"
-	EnvConfigPath          = "TUN_WAVE_CONFIG"
-	LegacyEnvConfigPath    = "VLESS_TUN_CONFIG"
+	SourceModeProxy            = "proxy"
+	SourceModeDirect           = "direct"
+	SourceModeAmnezia          = "amnezia"
+	SourceModeOpenConnect      = "openconnect"
+	CanonicalConfigDirName     = "wave-tun"
+	LegacyTunWaveConfigDirName = "tun-wave"
+	LegacyConfigDirName        = "vless-tun"
+	EnvConfigPath              = "WAVE_TUN_CONFIG"
+	LegacyTunWaveEnvConfigPath = "TUN_WAVE_CONFIG"
+	LegacyEnvConfigPath        = "VLESS_TUN_CONFIG"
 
 	RenderModeTun = "tun"
 
@@ -342,6 +344,13 @@ func DefaultPath() string {
 	return legacyRepoConfigPath
 }
 
+func LegacyTunWaveGlobalConfigPath() string {
+	if dir := userConfigRoot(); dir != "" {
+		return filepath.Join(dir, LegacyTunWaveConfigDirName, "config.json")
+	}
+	return legacyRepoConfigPath
+}
+
 func LegacyGlobalConfigPath() string {
 	if dir := userConfigRoot(); dir != "" {
 		return filepath.Join(dir, LegacyConfigDirName, "config.json")
@@ -403,15 +412,22 @@ func DefaultForPath(path string) ProjectConfig {
 		},
 	}
 
-	if absPath, err := filepath.Abs(path); err == nil && (absPath == defaultPathAbs() || absPath == legacyGlobalConfigPathAbs()) {
-		dirName := CanonicalConfigDirName
-		if absPath != defaultPathAbs() {
+	if absPath, err := filepath.Abs(path); err == nil {
+		var dirName string
+		switch absPath {
+		case defaultPathAbs():
+			dirName = CanonicalConfigDirName
+		case legacyTunWaveGlobalConfigPathAbs():
+			dirName = LegacyTunWaveConfigDirName
+		case legacyGlobalConfigPathAbs():
 			dirName = LegacyConfigDirName
 		}
-		if cacheDir := userCacheRoot(); cacheDir != "" {
-			cfg.CacheDir = filepath.Join(cacheDir, dirName)
+		if dirName != "" {
+			if cacheDir := userCacheRoot(); cacheDir != "" {
+				cfg.CacheDir = filepath.Join(cacheDir, dirName)
+			}
+			cfg.Artifacts.SingboxConfigPath = filepath.Join(filepath.Dir(absPath), "generated", "sing-box.json")
 		}
-		cfg.Artifacts.SingboxConfigPath = filepath.Join(filepath.Dir(absPath), "generated", "sing-box.json")
 	}
 
 	return cfg
@@ -645,7 +661,7 @@ func ResolveLoadPath(path string) (string, error) {
 		return filepath.Abs(expandUserHome(trimmed))
 	}
 
-	for _, name := range []string{EnvConfigPath, LegacyEnvConfigPath} {
+	for _, name := range []string{EnvConfigPath, LegacyTunWaveEnvConfigPath, LegacyEnvConfigPath} {
 		if envPath := strings.TrimSpace(os.Getenv(name)); envPath != "" {
 			return filepath.Abs(expandUserHome(envPath))
 		}
@@ -655,9 +671,11 @@ func ResolveLoadPath(path string) (string, error) {
 	if _, err := os.Stat(globalPath); err == nil {
 		return globalPath, nil
 	}
-	if legacyPath := legacyGlobalConfigPathAbs(); legacyPath != globalPath {
-		if _, err := os.Stat(legacyPath); err == nil {
-			return legacyPath, nil
+	for _, legacyPath := range []string{legacyTunWaveGlobalConfigPathAbs(), legacyGlobalConfigPathAbs()} {
+		if legacyPath != globalPath {
+			if _, err := os.Stat(legacyPath); err == nil {
+				return legacyPath, nil
+			}
 		}
 	}
 
@@ -1676,8 +1694,17 @@ func (c ProjectConfig) SourceKeychain() SourceKeychainConfig {
 		value.FallbackService = c.Source.Auth.FallbackService
 		value.Account = c.Source.Auth.Record
 	}
-	value.Service = firstNonEmpty(value.Service, "tun-wave")
-	value.FallbackService = firstNonEmpty(value.FallbackService, "multi-tun")
+	value.Service = firstNonEmpty(value.Service, "wave-tun")
+	if value.FallbackService == "" {
+		switch value.Service {
+		case "tun-wave":
+			value.FallbackService = "multi-tun"
+		case "multi-tun":
+			value.FallbackService = "multi-tun"
+		default:
+			value.FallbackService = "tun-wave"
+		}
+	}
 	value.Account = firstNonEmpty(value.Account, "amnezia/key")
 	return value
 }
@@ -1690,8 +1717,18 @@ func (c ProjectConfig) SourceAuth() *SourceAuthConfig {
 		cp := *c.Source.Auth
 		cp.Mode = strings.ToLower(strings.TrimSpace(cp.Mode))
 		if cp.Mode == "keychain" {
-			cp.Service = firstNonEmpty(strings.TrimSpace(cp.Service), "tun-wave")
-			cp.FallbackService = firstNonEmpty(strings.TrimSpace(cp.FallbackService), "multi-tun")
+			cp.Service = firstNonEmpty(strings.TrimSpace(cp.Service), "wave-tun")
+			cp.FallbackService = strings.TrimSpace(cp.FallbackService)
+			if cp.FallbackService == "" {
+				switch cp.Service {
+				case "tun-wave":
+					cp.FallbackService = "multi-tun"
+				case "multi-tun":
+					cp.FallbackService = "multi-tun"
+				default:
+					cp.FallbackService = "tun-wave"
+				}
+			}
 		}
 		return &cp
 	}
@@ -2098,6 +2135,14 @@ func defaultPathAbs() string {
 	return path
 }
 
+func legacyTunWaveGlobalConfigPathAbs() string {
+	path := LegacyTunWaveGlobalConfigPath()
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return path
+}
+
 func legacyGlobalConfigPathAbs() string {
 	path := LegacyGlobalConfigPath()
 	if abs, err := filepath.Abs(path); err == nil {
@@ -2415,7 +2460,7 @@ func (c ProjectConfig) AWGProcessNames() []string {
 	if value != nil && value.ProcessNames != nil {
 		return normalizeStrings(value.ProcessNames)
 	}
-	return []string{"tun-wave", "vless-tun"}
+	return []string{"wave-tun", "tun-wave", "vless-tun"}
 }
 func (c ProjectConfig) AWGMTU() int {
 	value := c.EngineConfig().AWG

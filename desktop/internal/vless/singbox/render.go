@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
 )
 
 // Default direct DNS constants mirror config.DefaultDirectDNS*. Runtime rendering

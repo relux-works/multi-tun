@@ -26,7 +26,7 @@ import (
 	"os"
 	"time"
 
-	"multi-tun/lab/singbox-tun/pattern"
+	"github.com/relux-works/wave-tun/lab/singbox-tun/pattern"
 )
 
 func main() {

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 )
 
 func withProcessIdentity(t *testing.T, comm string, started time.Time, err error) {

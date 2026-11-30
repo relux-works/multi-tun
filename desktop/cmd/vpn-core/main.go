@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"multi-tun/desktop/internal/core/vpncorecli"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncorecli"
 )
 
 func main() {

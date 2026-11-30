@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"multi-tun/desktop/internal/processidentity"
+	"github.com/relux-works/wave-tun/desktop/internal/processidentity"
 )
 
 var (

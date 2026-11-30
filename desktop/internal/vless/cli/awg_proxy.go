@@ -12,9 +12,9 @@ import (
 	"strconv"
 	"syscall"
 
-	"multi-tun/desktop/internal/vless/amnezia"
-	"multi-tun/desktop/internal/vless/awg"
-	"multi-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/amnezia"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/awg"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 )
 
 var awgSidecarExecutableFunc = defaultAWGSidecarExecutable

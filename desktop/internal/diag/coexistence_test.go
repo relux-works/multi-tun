@@ -648,8 +648,8 @@ func TestEvaluateCoexistenceDNSHandoffDriftAndWedgedResolver(t *testing.T) {
 			DNSHandoffExpected:  []string{"8.8.4.4"},
 			DNSHandoffActual:    []string{"8.8.4.4"},
 			CriticalHostProbes: map[string][]netip.Addr{
-				"api.example.test":    nil,
-				"other.example.test":  {netip.MustParseAddr("198.51.100.10")},
+				"api.example.test":   nil,
+				"other.example.test": {netip.MustParseAddr("198.51.100.10")},
 			},
 		})
 		if h.DNSHandoffDrifted {

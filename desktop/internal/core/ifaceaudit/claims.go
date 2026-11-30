@@ -7,10 +7,10 @@ import (
 	"sort"
 	"strings"
 
-	"multi-tun/desktop/internal/anyconnect/openconnect"
-	"multi-tun/desktop/internal/anyconnect/openconnectcfg"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/session"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnect"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcfg"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
 )
 
 type ClaimCollection struct {

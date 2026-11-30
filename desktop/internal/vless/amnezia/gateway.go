@@ -25,7 +25,7 @@ import (
 	"sync"
 	"time"
 
-	"multi-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
 )
 
 const DefaultGatewayEndpoint = "http://gw.amnezia.org:80/"
@@ -459,6 +459,14 @@ func workingProxyCachePath() string {
 	if err != nil || home == "" {
 		return ""
 	}
+	return filepath.Join(home, ".cache", "wave-tun", "amnezia-working-proxy")
+}
+
+func legacyWorkingProxyCachePath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
 	return filepath.Join(home, ".cache", "tun-wave", "amnezia-working-proxy")
 }
 
@@ -469,11 +477,17 @@ func (c *GatewayClient) loadCachedProxy() string {
 	if p != "" || !c.isDefaultTransport() {
 		return p
 	}
-	path := workingProxyCachePath()
-	if path == "" {
-		return ""
+	var b []byte
+	var err error
+	for _, path := range []string{workingProxyCachePath(), legacyWorkingProxyCachePath()} {
+		if path == "" {
+			continue
+		}
+		b, err = os.ReadFile(path)
+		if err == nil {
+			break
+		}
 	}
-	b, err := os.ReadFile(path)
 	if err != nil {
 		return ""
 	}

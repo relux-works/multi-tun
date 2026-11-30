@@ -78,7 +78,7 @@ type CoexistenceFinding struct {
 }
 
 // CoexistenceHealth reports third-party macOS Network Extensions and content
-// filter coexistence posture alongside TunWave.
+// filter coexistence posture alongside WaveTun.
 type CoexistenceHealth struct {
 	Available               bool                   `json:"available"`
 	NetworkExtensions       []NetworkExtensionInfo `json:"network_extensions,omitempty"`
@@ -149,6 +149,8 @@ type CoexistenceSnapshot struct {
 
 var protectedTunnelTokens = []string{
 	"sing-box",
+	"wave-tun",
+	"wave-tun-configurator",
 	"tun-wave",
 	"tun-wave-configurator",
 	"vless-tun",
@@ -867,7 +869,7 @@ func readPlistFilteredApps(dec *xml.Decoder, start xml.StartElement) ([]AdGuardF
 }
 
 // DetectFilteredProtectedApps checks AdGuard's enabled filtered-app entries
-// against TunWave tunnel binaries and protected AI/agent binaries using exact
+// against WaveTun tunnel binaries and protected AI/agent binaries using exact
 // token matching (avoiding substring false positives).
 func DetectFilteredProtectedApps(apps []AdGuardFilteredApp, extraAgentTargets []string) (tunnelHits []string, agentHits []string) {
 	tunnelSet := make(map[string]struct{}, len(protectedTunnelTokens))
@@ -1118,7 +1120,7 @@ func EvaluateCoexistence(snap CoexistenceSnapshot) CoexistenceHealth {
 		})
 	}
 	if dnsProtectionActive {
-		parts := []string{"AdGuard DNS Protection intercepts port-53 queries ahead of TunWave split-horizon DNS"}
+		parts := []string{"AdGuard DNS Protection intercepts port-53 queries ahead of WaveTun split-horizon DNS"}
 		if len(enabledDNSFilters) > 0 {
 			parts = append(parts, "filters="+strings.Join(enabledDNSFilters, ","))
 		}
@@ -1131,7 +1133,7 @@ func EvaluateCoexistence(snap CoexistenceSnapshot) CoexistenceHealth {
 			Code:        FindingAdGuardDNSProxyConflict,
 			Severity:    "warn",
 			Detail:      strings.Join(parts, "; "),
-			Remediation: "Disable AdGuard DNS Protection so TunWave sing-box hijack-dns and /etc/resolver/* remain the single DNS authority (browser HTTPS ad-blocking stays intact).",
+			Remediation: "Disable AdGuard DNS Protection so WaveTun sing-box hijack-dns and /etc/resolver/* remain the single DNS authority (browser HTTPS ad-blocking stays intact).",
 		})
 	}
 	if doubleFiltering {
@@ -1266,7 +1268,7 @@ func evaluateDNSHandoffAndCriticalHosts(h *CoexistenceHealth, snap CoexistenceSn
 				Code:        FindingDNSHandoffDrift,
 				Severity:    "fail",
 				Detail:      fmt.Sprintf("Active TUN DNS handoff on %s drifted (expected [%s], actual [%s])", serviceLabel, strings.Join(expected, ","), actualLabel),
-				Remediation: "Re-apply DNS handoff via 'tun-wave up <egress>' or enable per-tunnel auto_reconnect so TunWave watchdog self-heals macOS DNS drift automatically.",
+				Remediation: "Re-apply DNS handoff via 'wave-tun up <egress>' or enable per-tunnel auto_reconnect so WaveTun watchdog self-heals macOS DNS drift automatically.",
 			})
 		}
 	}
@@ -1306,6 +1308,6 @@ func evaluateDNSHandoffAndCriticalHosts(h *CoexistenceHealth, snap CoexistenceSn
 		Code:        FindingDNSResolverWedged,
 		Severity:    "fail",
 		Detail:      detail,
-		Remediation: "Flush/cycle macOS DNS (dscacheutil -flushcache && sudo killall -HUP mDNSResponder, or bounce Wi-Fi DNS handoff) or enable per-tunnel auto_reconnect so TunWave watchdog runs non-disruptive DNS self-heal automatically.",
+		Remediation: "Flush/cycle macOS DNS (dscacheutil -flushcache && sudo killall -HUP mDNSResponder, or bounce Wi-Fi DNS handoff) or enable per-tunnel auto_reconnect so WaveTun watchdog runs non-disruptive DNS self-heal automatically.",
 	})
 }

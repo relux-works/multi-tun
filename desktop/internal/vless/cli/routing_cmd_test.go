@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"multi-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 )
 
 func TestRunRoutingBypassAndRouteAddRemove(t *testing.T) {

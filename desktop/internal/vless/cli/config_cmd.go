@@ -16,15 +16,15 @@ import (
 	"strings"
 	"syscall"
 
-	"multi-tun/desktop/internal/core/failclosed"
-	"multi-tun/desktop/internal/core/vpncore"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/dsl"
-	"multi-tun/desktop/internal/vless/model"
-	"multi-tun/desktop/internal/vless/singbox"
+	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/singbox"
 )
 
-const configuratorSchemaVersion = "tun-wave-configurator/v1"
+const configuratorSchemaVersion = "wave-tun-configurator/v1"
 
 // configStdin is replaceable in tests for piping `-` payloads.
 var configStdin io.Reader = os.Stdin
@@ -76,7 +76,7 @@ func (a *App) runConfig(args []string) int {
 }
 
 func (a *App) configCmdPrefix() string {
-	if strings.EqualFold(a.programName, "tun-wave-configurator") {
+	if isConfiguratorProgramName(a.programName) {
 		return a.programName
 	}
 	return a.programName + " config"
@@ -288,9 +288,9 @@ func (a *App) runConfigGuide(args []string) int {
 		return writeConfigJSON(a.stdout, payload)
 	}
 
-	fmt.Fprintf(a.stdout, "# TunWave Configurator Operating Guide (%s)\n\n", configuratorSchemaVersion)
+	fmt.Fprintf(a.stdout, "# WaveTun Configurator Operating Guide (%s)\n\n", configuratorSchemaVersion)
 	fmt.Fprintf(a.stdout, "- **Single Source of Truth Config:** `%s`\n", resolvedPath)
-	fmt.Fprintln(a.stdout, "- **Resolution Precedence:** `--config <path>` -> `$TUN_WAVE_CONFIG` -> `~/.config/tun-wave/config.json`")
+	fmt.Fprintln(a.stdout, "- **Resolution Precedence:** `--config <path>` -> `$WAVE_TUN_CONFIG` (fallback `$TUN_WAVE_CONFIG`, `$VLESS_TUN_CONFIG`) -> `~/.config/wave-tun/config.json` (fallback `~/.config/tun-wave/config.json`, `~/.config/vless-tun/config.json`)")
 	fmt.Fprintln(a.stdout, "- **Mutation Guarantees:** Strict DSL & acyclic ref validation -> preview -> atomic `0600` write -> automatic hot-reconcile (unless `--no-apply` or `--dry-run`).")
 	fmt.Fprintf(a.stdout, "- **Refusal Codes:** `%s`, `%s`, `%s`, `%s`\n\n",
 		dsl.RefusalInvalidDSL, dsl.RefusalUnknownRef, dsl.RefusalCycleDetected, dsl.RefusalUnknownTunnel)
@@ -379,8 +379,12 @@ func (a *App) runConfigSchema(args []string) int {
 		"config_path":    resolvedPath,
 		"config_path_precedence": []string{
 			"--config <path>",
+			"$WAVE_TUN_CONFIG",
 			"$TUN_WAVE_CONFIG",
+			"$VLESS_TUN_CONFIG",
+			"~/.config/wave-tun/config.json",
 			"~/.config/tun-wave/config.json",
+			"~/.config/vless-tun/config.json",
 		},
 		"dsl": map[string]any{
 			"supports_string_expr": true,

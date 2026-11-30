@@ -3,9 +3,9 @@ package stack
 import (
 	"context"
 	"errors"
-	"multi-tun/desktop/internal/anyconnect/openconnect"
-	"multi-tun/desktop/internal/anyconnect/openconnectcfg"
-	"multi-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnect"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcfg"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 	"net"
 	"os"
 	"path/filepath"

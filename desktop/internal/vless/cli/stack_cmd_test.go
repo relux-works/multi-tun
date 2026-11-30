@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/anyconnect/openconnectcfg"
-	"multi-tun/desktop/internal/stack"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/model"
-	"multi-tun/desktop/internal/vless/session"
-	"multi-tun/desktop/internal/vless/singbox"
-	"multi-tun/desktop/internal/vless/subscription"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcfg"
+	"github.com/relux-works/wave-tun/desktop/internal/stack"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/singbox"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/subscription"
 )
 
 type fakeStackCLI struct {
@@ -106,7 +106,7 @@ func TestUnifiedCLIStackLifecycleDispatch(t *testing.T) {
 	run := func(args ...string) {
 		t.Helper()
 		var out, errOut bytes.Buffer
-		if code := NewWithName(&out, &errOut, "tun-wave").Run(args); code != 0 {
+		if code := NewWithName(&out, &errOut, "wave-tun").Run(args); code != 0 {
 			t.Fatalf("%v: exit=%d %s", args, code, errOut.String())
 		}
 	}
@@ -192,7 +192,7 @@ func TestCoordinatedRouteOnlyExclusionDoesNotInventDNS(t *testing.T) {
 }
 func TestPACServeIsRegisteredInUnifiedCLI(t *testing.T) {
 	var stderr bytes.Buffer
-	if code := NewWithName(io.Discard, &stderr, "tun-wave").Run([]string{"__pac-serve", "--upstream-url"}); code != 2 || strings.Contains(stderr.String(), "unknown command") {
+	if code := NewWithName(io.Discard, &stderr, "wave-tun").Run([]string{"__pac-serve", "--upstream-url"}); code != 2 || strings.Contains(stderr.String(), "unknown command") {
 		t.Fatalf("PAC dispatch exit %d: %s", code, stderr.String())
 	}
 }

@@ -7,10 +7,11 @@ import (
 )
 
 const (
-	DefaultKeychainService  = "tun-wave"
-	FallbackKeychainService = "multi-tun"
-	DefaultKeychainAccount  = "amnezia/key"
-	PlaceholderKey          = "PLACEHOLDER_AMNEZIA_KEY_REPLACE_ME"
+	DefaultKeychainService        = "wave-tun"
+	FallbackKeychainService       = "tun-wave"
+	LegacyMultiTunKeychainService = "multi-tun"
+	DefaultKeychainAccount        = "amnezia/key"
+	PlaceholderKey                = "PLACEHOLDER_AMNEZIA_KEY_REPLACE_ME"
 
 	CodeKeyMissing           = "AMNEZIA_KEY_MISSING"
 	CodeKeyEmpty             = "AMNEZIA_KEY_EMPTY"

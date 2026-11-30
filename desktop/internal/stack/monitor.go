@@ -70,8 +70,8 @@ type MemberMonitorStatus struct {
 	lastDNSProbeAt    time.Time
 }
 
-// WatchdogSnapshot is persisted atomically (mode 0600) so `tun-wave watchdog status`
-// and `tun-wave status` can display live per-tunnel auto-reconnect health.
+// WatchdogSnapshot is persisted atomically (mode 0600) so `wave-tun watchdog status`
+// and `wave-tun status` can display live per-tunnel auto-reconnect health.
 type WatchdogSnapshot struct {
 	Version    int                   `json:"version"`
 	PID        int                   `json:"pid"`
@@ -405,7 +405,7 @@ func (m *Monitor) CheckOnce(ctx context.Context) (bool, error) {
 		after := m.opts.Now()
 
 		if recErr == nil && report.Verdict == VerdictClose {
-			// Member was explicitly stopped (`tun-wave down` / `stop`) before reconnect ran.
+			// Member was explicitly stopped (`wave-tun down` / `stop`) before reconnect ran.
 			m.mu.Lock()
 			delete(m.members, key)
 			m.mu.Unlock()
@@ -449,7 +449,7 @@ func (m *Monitor) CheckOnce(ctx context.Context) (bool, error) {
 			selector, attemptNum, delay.Round(time.Millisecond), nextRetry.Format(time.RFC3339), recErr)
 	}
 
-	// Prune tunnels that were explicitly stopped via `tun-wave down` / `stop`.
+	// Prune tunnels that were explicitly stopped via `wave-tun down` / `stop`.
 	m.mu.Lock()
 	for key := range m.members {
 		if !seen[key] {

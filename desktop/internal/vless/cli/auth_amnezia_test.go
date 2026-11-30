@@ -27,13 +27,13 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/core/vpncore"
-	"multi-tun/desktop/internal/vless/amnezia"
-	"multi-tun/desktop/internal/vless/awg"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/model"
-	"multi-tun/desktop/internal/vless/session"
-	"multi-tun/desktop/internal/vless/subscription"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/amnezia"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/awg"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/subscription"
 )
 
 // Fail closed even if a new test forgets to inject its own store. This guard is
@@ -136,7 +136,7 @@ func (f *amneziaFake) run(_ context.Context, name string, args []string, input [
 func runAmneziaCLI(t *testing.T, want int, secrets []string, args ...string) string {
 	t.Helper()
 	var out, errOut bytes.Buffer
-	code := NewWithName(&out, &errOut, "tun-wave").Run(args)
+	code := NewWithName(&out, &errOut, "wave-tun").Run(args)
 	text := out.String() + errOut.String()
 	for _, secret := range secrets {
 		if secret != "" && strings.Contains(text, secret) {
@@ -193,12 +193,13 @@ func TestAuthAmneziaCheckStates(t *testing.T) {
 		name, secret, service, state, code string
 		missing, denied                    bool
 	}{
-		{name: "present", secret: "opaque-secret", service: "tun-wave", state: "present"},
-		{name: "placeholder", secret: amnezia.PlaceholderKey, service: "tun-wave", state: "placeholder", code: amnezia.CodeKeyPlaceholder},
+		{name: "present", secret: "opaque-secret", service: "wave-tun", state: "present"},
+		{name: "placeholder", secret: amnezia.PlaceholderKey, service: "wave-tun", state: "placeholder", code: amnezia.CodeKeyPlaceholder},
 		{name: "missing", missing: true, state: "missing", service: "multi-tun", code: amnezia.CodeKeyMissing},
-		{name: "empty", service: "tun-wave", state: "empty", code: amnezia.CodeKeyEmpty},
-		{name: "denied", denied: true, service: "tun-wave", state: "access_denied", code: amnezia.CodeKeychainAccessDenied},
-		{name: "fallback", secret: "fallback-secret", service: "multi-tun", state: "present"},
+		{name: "empty", service: "wave-tun", state: "empty", code: amnezia.CodeKeyEmpty},
+		{name: "denied", denied: true, service: "wave-tun", state: "access_denied", code: amnezia.CodeKeychainAccessDenied},
+		{name: "fallback-tun-wave", secret: "fallback-tun-wave-secret", service: "tun-wave", state: "present"},
+		{name: "fallback-multi-tun", secret: "fallback-secret", service: "multi-tun", state: "present"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := installAmneziaFake(t)
@@ -213,7 +214,8 @@ func TestAuthAmneziaCheckStates(t *testing.T) {
 				want = 0
 			}
 			out := runAmneziaCLI(t, want, []string{tc.secret, "credential-error-secret"}, "auth", "amnezia", "--check")
-			for _, line := range []string{"state: " + tc.state, "service: " + tc.service, "account: amnezia/key", "refusal_code: " + tc.code, fmt.Sprintf("used_fallback: %t", tc.service == "multi-tun"), fmt.Sprintf("bytes: %d", len(tc.secret))} {
+			usedFallback := tc.service == "tun-wave" || tc.service == "multi-tun"
+			for _, line := range []string{"state: " + tc.state, "service: " + tc.service, "account: amnezia/key", "refusal_code: " + tc.code, fmt.Sprintf("used_fallback: %t", usedFallback), fmt.Sprintf("bytes: %d", len(tc.secret))} {
 				if !strings.Contains(out, line+"\n") {
 					t.Fatalf("missing %q in %s", line, out)
 				}
@@ -277,7 +279,7 @@ func TestAuthAmneziaPlaceholderPolicy(t *testing.T) {
 	}
 	amneziaStdin = strings.NewReader(amnezia.PlaceholderKey)
 	runAmneziaCLI(t, 0, []string{amnezia.PlaceholderKey}, "auth", "amnezia", "--stdin", "--allow-placeholder")
-	if f.items["tun-wave/amnezia/key"] != amnezia.PlaceholderKey {
+	if f.items["wave-tun/amnezia/key"] != amnezia.PlaceholderKey {
 		t.Fatal("explicit placeholder scaffolding failed")
 	}
 }
@@ -338,7 +340,7 @@ func setupAmneziaConfig(t *testing.T, extra ...string) (string, config.ProjectCo
 	path := filepath.Join(t.TempDir(), "config.json")
 	args := append([]string{"setup", "--config", path, "--source-mode", "amnezia"}, extra...)
 	out := runAmneziaCLI(t, 0, nil, args...)
-	if !strings.Contains(out, "tun-wave auth amnezia") {
+	if !strings.Contains(out, "wave-tun auth amnezia") {
 		t.Fatal("setup lacks credential hint")
 	}
 	cfg, _, err := loadEffectiveConfig(path, config.SelectionOptions{})
@@ -374,7 +376,7 @@ func TestAmneziaOfflineCLIWorkflow(t *testing.T) {
 		t.Fatal("country alias not scaffolded")
 	}
 	key := amneziaVPNFixture(t, "DE", "US")
-	f.items["tun-wave/amnezia/key"] = key
+	f.items["wave-tun/amnezia/key"] = key
 	secrets := []string{key, "ambient-secret", "11111111-2222-3333-4444-555555555555"}
 	runAmneziaCLI(t, 0, secrets, "refresh", "--config", path)
 	out := runAmneziaCLI(t, 0, secrets, "list", "--config", path)
@@ -393,7 +395,7 @@ func TestAmneziaOfflineCLIWorkflow(t *testing.T) {
 		t.Fatalf("helper schema: %v", err)
 	}
 	out = runAmneziaCLI(t, 0, secrets, "diagnose", "config", "--config", path)
-	for _, want := range []string{"keychain_service: tun-wave", "keychain_account: amnezia/key", "keychain_state: present", "resolved: amnezia/us"} {
+	for _, want := range []string{"keychain_service: wave-tun", "keychain_account: amnezia/key", "keychain_state: present", "resolved: amnezia/us"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in %s", want, out)
 		}
@@ -402,7 +404,7 @@ func TestAmneziaOfflineCLIWorkflow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snapshot.Raw != "" || snapshot.SourceURL != "keychain://tun-wave/amnezia/key" || snapshot.SourceMode != "amnezia" || len(snapshot.Profiles) != 2 || snapshot.Profiles[1].CountryCode != "US" {
+	if snapshot.Raw != "" || snapshot.SourceURL != "keychain://wave-tun/amnezia/key" || snapshot.SourceMode != "amnezia" || len(snapshot.Profiles) != 2 || snapshot.Profiles[1].CountryCode != "US" {
 		t.Fatal("wrong redacted snapshot or country metadata")
 	}
 	for _, name := range []string{"snapshot.json", "subscription.txt"} {
@@ -439,7 +441,7 @@ func TestAmneziaRegionRefusalDoesNotMaskAmbiguityOrProbeFailure(t *testing.T) {
 	f := installAmneziaFake(t)
 	installProbeSelectionSeams(t, nil, false)
 	path, cfg := setupAmneziaConfig(t)
-	f.items["tun-wave/amnezia/key"] = amneziaVPNFixture(t, "US", "US")
+	f.items["wave-tun/amnezia/key"] = amneziaVPNFixture(t, "US", "US")
 	previousDial := profileProbeDialContext
 	profileProbeDialContext = func(context.Context, string, string) (net.Conn, error) {
 		return nil, errors.New("offline probe failure")
@@ -504,7 +506,7 @@ func TestAmneziaAllRefusalsLeaveRunningSessionUntouched(t *testing.T) {
 				}
 			}
 			if !tc.missing {
-				f.items["tun-wave/amnezia/key"] = tc.key
+				f.items["wave-tun/amnezia/key"] = tc.key
 			}
 			if tc.denied {
 				f.failure = &amnezia.CommandResult{ExitCode: 36, Stderr: []byte("tool-error-secret")}
@@ -601,15 +603,15 @@ func TestDiagnoseAmneziaMissingKeyIsRedacted(t *testing.T) {
 }
 
 func TestNewWithNameUsage(t *testing.T) {
-	for _, name := range []string{"tun-wave", "vless-tun", ""} {
+	for _, name := range []string{"wave-tun", "tun-wave", "vless-tun", ""} {
 		var out bytes.Buffer
 		if NewWithName(&out, io.Discard, name).Run([]string{"--help"}) != 0 {
 			t.Fatal("help failed")
 		}
 		if name == "" {
-			name = "tun-wave"
+			name = "wave-tun"
 		}
-		for _, want := range []string{"  " + name + " setup", "  " + name + " auth amnezia", "VLESS, Xray, and Amnezia VPN", "vless-tun symlink compatibility", "~/.config/tun-wave/config.json", "~/.config/vless-tun/config.json", "TUN_WAVE_CONFIG", "VLESS_TUN_CONFIG"} {
+		for _, want := range []string{"  " + name + " setup", "  " + name + " auth amnezia", "VLESS, Xray, and Amnezia VPN", "wave-tun-configurator", "tun-wave-configurator", "vless-tun symlink compatibility", "~/.config/wave-tun/config.json", "~/.config/tun-wave/config.json", "~/.config/vless-tun/config.json", "WAVE_TUN_CONFIG", "TUN_WAVE_CONFIG", "VLESS_TUN_CONFIG"} {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("usage missing %q", want)
 			}
@@ -808,7 +810,7 @@ func TestAmneziaGatewayAWGOfflineCLIWorkflow(t *testing.T) {
 	dials := installProbeSelectionSeams(t, nil, false)
 	path, cfg := setupAmneziaConfig(t)
 	token := cliGatewayToken(t, "awg")
-	f.items["tun-wave/amnezia/key"] = token
+	f.items["wave-tun/amnezia/key"] = token
 	export := cliAWGExport(t, "$WIREGUARD_CLIENT_PRIVATE_KEY")
 	var mu sync.Mutex
 	var installation string
@@ -969,7 +971,7 @@ func assertAWGFrontend(t *testing.T, cfg config.ProjectConfig) {
 		}
 	}
 	for _, rule := range doc.Route.Rules {
-		if reflect.DeepEqual(rule.ProcessNames, []string{"tun-wave", "vless-tun", "openconnect"}) {
+		if reflect.DeepEqual(rule.ProcessNames, []string{"wave-tun", "tun-wave", "vless-tun", "openconnect"}) {
 			processes = true
 		}
 	}
@@ -983,7 +985,7 @@ func TestAmneziaAWGDirectCacheAndRuntime(t *testing.T) {
 	dials := installProbeSelectionSeams(t, nil, false)
 	path, cfg := setupAmneziaConfig(t)
 	key := cliAWGExport(t, syntheticAWGKey(1))
-	f.items["tun-wave/amnezia/key"] = key
+	f.items["wave-tun/amnezia/key"] = key
 	secrets := []string{key, syntheticAWGKey(1), syntheticAWGKey(3), syntheticAWGKey(4)}
 	snapshot, err := refreshAmneziaSource(cfg)
 	if err != nil {
@@ -1049,7 +1051,7 @@ func TestAmneziaSkipTCPProbeFilters(t *testing.T) {
 func TestResolveAmneziaGatewayVLESSAndCredentialMismatch(t *testing.T) {
 	f := installAmneziaFake(t)
 	_, cfg := setupAmneziaConfig(t)
-	f.items["tun-wave/amnezia/key"] = cliGatewayToken(t, "vless")
+	f.items["wave-tun/amnezia/key"] = cliGatewayToken(t, "vless")
 	export := amneziaVPNFixture(t, "US")
 	installCLIGateway(t, func(path string, request map[string]any) any {
 		if path != "/v1/config" || request["service_protocol"] != "vless" {
@@ -1063,11 +1065,11 @@ func TestResolveAmneziaGatewayVLESSAndCredentialMismatch(t *testing.T) {
 	if err != nil || awgCfg != nil || resolved.Protocol != "vless" || resolved.Host != "203.0.113.1" || resolved.Port != 443 {
 		t.Fatal("gateway VLESS runtime was not resolved")
 	}
-	f.items["tun-wave/amnezia/key"] = cliAWGExport(t, syntheticAWGKey(1))
+	f.items["wave-tun/amnezia/key"] = cliAWGExport(t, syntheticAWGKey(1))
 	if _, _, err := resolveAmneziaRuntime(context.Background(), cfg, p); !amnezia.IsRefusalCode(err, amnezia.CodeKeyInvalid) {
 		t.Fatal("stale gateway catalog accepted non-gateway credentials")
 	}
-	f.items["tun-wave/amnezia/key"] = amneziaTestURI
+	f.items["wave-tun/amnezia/key"] = amneziaTestURI
 	ordinary := model.Profile{ID: "ordinary", Protocol: "vless"}
 	actual, c, err := resolveAmneziaRuntime(context.Background(), cfg, ordinary)
 	if err != nil || c != nil || !reflect.DeepEqual(actual, ordinary) {
@@ -1083,7 +1085,7 @@ func TestAmneziaGatewayRefusalsPreserveSessionAndFiles(t *testing.T) {
 			h := installReconnectHarness(t)
 			path, cfg := setupAmneziaConfig(t)
 			token := cliGatewayToken(t, "awg")
-			f.items["tun-wave/amnezia/key"] = token
+			f.items["wave-tun/amnezia/key"] = token
 			export := cliAWGExport(t, "$WIREGUARD_CLIENT_PRIVATE_KEY")
 			installCLIGateway(t, func(path string, request map[string]any) any {
 				if path == "/v1/account_info" {
@@ -1174,7 +1176,7 @@ func TestUnifiedSourceSecretModes(t *testing.T) {
 					secret = "https://subscription.example/token-sensitive"
 				}
 				auth := &config.SourceAuthConfig{Mode: "keychain", Record: "sample/key"}
-				fake.items["tun-wave/sample/key"] = secret
+				fake.items["wave-tun/sample/key"] = secret
 				if storage != "keychain" {
 					path := filepath.Join(t.TempDir(), "key")
 					value := secret
@@ -1252,7 +1254,7 @@ func TestUnifiedSecretRefreshCachesAreRedacted(t *testing.T) {
 					}
 					cfg.Source.Auth.Path = path
 				} else {
-					fake.items["tun-wave/sample/key"] = secret
+					fake.items["wave-tun/sample/key"] = secret
 				}
 				snap, err := refreshSource(cfg)
 				if err != nil || snap.Raw != "" || snap.SourceURL == secret || !strings.HasPrefix(snap.SourceURL, storage+"://") {
@@ -1288,11 +1290,11 @@ func TestAuthMigrateClearsPlaintextAndCachedRaw(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := loaded.Servers["phantombot"].Source
-	if source.URL != "" || source.Auth == nil || source.Auth.Mode != "keychain" || source.Auth.Record != "phantombot/key" || fake.items["tun-wave/phantombot/key"] != amneziaTestURI {
+	if source.URL != "" || source.Auth == nil || source.Auth.Mode != "keychain" || source.Auth.Record != "phantombot/key" || fake.items["wave-tun/phantombot/key"] != amneziaTestURI {
 		t.Fatal("migration did not store and rewrite source")
 	}
 	snap, err := subscription.LoadCache(cfg.CacheDir)
-	if err != nil || snap.Raw != "" || snap.SourceURL != "keychain://tun-wave/phantombot/key" {
+	if err != nil || snap.Raw != "" || snap.SourceURL != "keychain://wave-tun/phantombot/key" {
 		t.Fatalf("migration failed to redact cache: %+v %v", snap, err)
 	}
 	raw, err := os.ReadFile(path)
@@ -1305,7 +1307,7 @@ func TestAuthNonAmneziaServerLifecycle(t *testing.T) {
 	fake := installAmneziaFake(t)
 	amneziaStdin = strings.NewReader(amneziaTestURI)
 	runAmneziaCLI(t, 0, []string{amneziaTestURI}, "auth", "phantombot", "--stdin")
-	if fake.items["tun-wave/phantombot/key"] != amneziaTestURI {
+	if fake.items["wave-tun/phantombot/key"] != amneziaTestURI {
 		t.Fatal("wrong server record")
 	}
 	runAmneziaCLI(t, 0, []string{amneziaTestURI}, "auth", "phantombot", "--check")

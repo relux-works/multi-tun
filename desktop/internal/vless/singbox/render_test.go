@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"multi-tun/desktop/internal/core/vpncore"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/model"
-	"multi-tun/desktop/internal/vless/subscription"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/subscription"
 )
 
 // The matcher reads only domain predicates from the rendered config. It checks
@@ -68,7 +68,7 @@ func TestRenderComposedDNSAndRoutePrecedenceAcrossBackends(t *testing.T) {
 	}{
 		{"VLESS", RenderWithOptions, []any{"openconnect"}},
 		{"Xray", RenderXrayFrontendWithOptions, []any{"xray", "openconnect"}},
-		{"AWG", RenderAWGFrontendWithOptions, []any{"tun-wave", "vless-tun", "openconnect"}},
+		{"AWG", RenderAWGFrontendWithOptions, []any{"wave-tun", "tun-wave", "vless-tun", "openconnect"}},
 	} {
 		for _, overlay := range []bool{false, true} {
 			for _, bypass := range []bool{false, true} {
@@ -1221,7 +1221,7 @@ func TestRenderAWGFrontendLoopProtection(t *testing.T) {
 			rules := route["rules"].([]any)
 			first := rules[0].(map[string]any)
 			names := first["process_name"].([]any)
-			if first["outbound"] != "direct" || !slices.Contains(names, any("tun-wave")) || !slices.Contains(names, any("vless-tun")) || !slices.Contains(names, any("openconnect")) {
+			if first["outbound"] != "direct" || !slices.Contains(names, any("wave-tun")) || !slices.Contains(names, any("tun-wave")) || !slices.Contains(names, any("vless-tun")) || !slices.Contains(names, any("openconnect")) {
 				t.Fatal("sidecar process bypass missing")
 			}
 			tun := root["inbounds"].([]any)[0].(map[string]any)

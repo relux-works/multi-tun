@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 
-	"multi-tun/desktop/internal/core/ifaceaudit"
+	"github.com/relux-works/wave-tun/desktop/internal/core/ifaceaudit"
 )
 
 var (

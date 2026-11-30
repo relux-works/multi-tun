@@ -23,7 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"multi-tun/lab/singbox-tun/pattern"
+	"github.com/relux-works/wave-tun/lab/singbox-tun/pattern"
 )
 
 type streamResult struct {

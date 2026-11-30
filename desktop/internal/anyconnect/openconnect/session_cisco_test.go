@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 )
 
 func installPreStopSnapshotTestSeams(t *testing.T) CurrentSession {

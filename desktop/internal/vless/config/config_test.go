@@ -2,7 +2,7 @@ package config
 
 import (
 	"encoding/json"
-	"multi-tun/desktop/internal/anyconnect/openconnectcfg"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcfg"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,7 +64,7 @@ func TestSourceKeychainStrictJSON(t *testing.T) {
 	if got := cfg.SourceKeychain(); got != (SourceKeychainConfig{Service: "test", FallbackService: "fallback", Account: "test/key"}) {
 		t.Fatalf("keychain = %+v", got)
 	}
-	if got := (ProjectConfig{}).SourceKeychain(); got != (SourceKeychainConfig{Service: "tun-wave", FallbackService: "multi-tun", Account: "amnezia/key"}) {
+	if got := (ProjectConfig{}).SourceKeychain(); got != (SourceKeychainConfig{Service: "wave-tun", FallbackService: "tun-wave", Account: "amnezia/key"}) {
 		t.Fatalf("defaults = %+v", got)
 	}
 }
@@ -164,12 +164,14 @@ func TestAmneziaConfigPathPrecedence(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(root, "cache"))
 	t.Setenv(EnvConfigPath, "")
+	t.Setenv(LegacyTunWaveEnvConfigPath, "")
 	t.Setenv(LegacyEnvConfigPath, "")
 	t.Chdir(root)
-	canonical := filepath.Join(root, "config", "tun-wave", "config.json")
+	canonical := filepath.Join(root, "config", "wave-tun", "config.json")
+	legacyTunWave := filepath.Join(root, "config", "tun-wave", "config.json")
 	legacy := filepath.Join(root, "config", "vless-tun", "config.json")
 	local := filepath.Join(root, "configs", "local.json")
-	if DefaultPath() != canonical || LegacyGlobalConfigPath() != legacy || ResolveInitPath("") != canonical {
+	if DefaultPath() != canonical || LegacyTunWaveGlobalConfigPath() != legacyTunWave || LegacyGlobalConfigPath() != legacy || ResolveInitPath("") != canonical {
 		t.Fatal("unexpected default config paths")
 	}
 	assertPath := func(want string) {
@@ -198,16 +200,20 @@ func TestAmneziaConfigPathPrecedence(t *testing.T) {
 	assertPath(local)
 	write(legacy)
 	assertPath(legacy)
+	write(legacyTunWave)
+	assertPath(legacyTunWave)
 	write(canonical)
 	assertPath(canonical)
 	t.Setenv(LegacyEnvConfigPath, "legacy-env.json")
 	assertPath(filepath.Join(nested, "legacy-env.json"))
+	t.Setenv(LegacyTunWaveEnvConfigPath, "tun-wave-env.json")
+	assertPath(filepath.Join(nested, "tun-wave-env.json"))
 	t.Setenv(EnvConfigPath, "canonical-env.json")
 	assertPath(filepath.Join(nested, "canonical-env.json"))
 	if got, err := ResolveLoadPath("explicit.json"); err != nil || got != filepath.Join(nested, "explicit.json") {
 		t.Fatalf("explicit path = %q, %v", got, err)
 	}
-	for path, dir := range map[string]string{canonical: "tun-wave", legacy: "vless-tun"} {
+	for path, dir := range map[string]string{canonical: "wave-tun", legacyTunWave: "tun-wave", legacy: "vless-tun"} {
 		cfg := DefaultForPath(path)
 		if cfg.CacheDir != filepath.Join(root, "cache", dir) || cfg.Artifacts.SingboxConfigPath != filepath.Join(filepath.Dir(path), "generated", "sing-box.json") {
 			t.Fatalf("global defaults for %s = %+v", path, cfg.Artifacts)
@@ -1268,7 +1274,7 @@ func TestMergeSourceConfigIsolatesAmneziaAndProxyFields(t *testing.T) {
 
 	cfg.Source = SourceConfig{
 		Mode:     SourceModeAmnezia,
-		Keychain: &SourceKeychainConfig{Service: "tun-wave", Account: "amnezia/key"},
+		Keychain: &SourceKeychainConfig{Service: "wave-tun", Account: "amnezia/key"},
 	}
 	effectiveProxy, _, err := cfg.Effective(SelectionOptions{Server: "phantombot", Profile: "us"})
 	if err != nil {
@@ -1292,7 +1298,7 @@ func TestAWGEngineDefaultsAndArtifacts(t *testing.T) {
 	if cfg.EngineType() != EngineAWG || cfg.AWGSocksListen() != "127.0.0.1" || cfg.AWGSocksPort() != 20809 || cfg.AWGMTU() != 1280 {
 		t.Fatal("incorrect AWG defaults")
 	}
-	if got := strings.Join(cfg.AWGProcessNames(), ","); got != "tun-wave,vless-tun" {
+	if got := strings.Join(cfg.AWGProcessNames(), ","); got != "wave-tun,tun-wave,vless-tun" {
 		t.Fatalf("process names = %s", got)
 	}
 	for _, tc := range []struct{ input, want string }{{"/tmp/sing-box.json", "/tmp/awg.json"}, {"/tmp/singbox-us.json", "/tmp/awg-us.json"}, {"/tmp/frontend.json", "/tmp/frontend-awg.json"}} {

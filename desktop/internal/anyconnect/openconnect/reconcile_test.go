@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 )
 
 // Even pre-existing Connect/Stop tests cannot discover or invoke a real tunnel
@@ -23,13 +23,13 @@ func init() {
 
 func captureReconcile(t *testing.T) *[]string {
 	t.Helper()
-	previous := reconcileTunWaveOpenConnect
+	previous := reconcileWaveTunOpenConnect
 	var reasons []string
-	reconcileTunWaveOpenConnect = func(_ context.Context, reason string) error {
+	reconcileWaveTunOpenConnect = func(_ context.Context, reason string) error {
 		reasons = append(reasons, reason)
 		return errors.New("optional reconciliation unavailable")
 	}
-	t.Cleanup(func() { reconcileTunWaveOpenConnect = previous })
+	t.Cleanup(func() { reconcileWaveTunOpenConnect = previous })
 	return &reasons
 }
 
@@ -96,13 +96,13 @@ func TestDefaultReconcileMissingBinaryIsOptional(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { reconcileLookPathOpenConnect, reconcileCommandOpenConnect = previousLookup, previousCommand })
-	if err := defaultReconcileTunWave(context.Background(), "openconnect-start"); err != nil {
+	if err := defaultReconcileWaveTun(context.Background(), "openconnect-start"); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestDefaultReconcileResolutionAndDeadline(t *testing.T) {
-	for _, target := range []string{"tun-wave", "vless-tun", "/offline/bin/tun-wave", "/offline/vless-tun/vless-tun"} {
+	for _, target := range []string{"wave-tun", "tun-wave", "vless-tun", "/offline/bin/wave-tun", "/offline/bin/tun-wave", "/offline/vless-tun/vless-tun"} {
 		t.Run(target, func(t *testing.T) {
 			previousLookup, previousExe, previousCommand := reconcileLookPathOpenConnect, reconcileExecutableOpenConnect, reconcileCommandOpenConnect
 			reconcileExecutableOpenConnect = func() (string, error) { return "/offline/bin/openconnect-tun", nil }
@@ -127,7 +127,7 @@ func TestDefaultReconcileResolutionAndDeadline(t *testing.T) {
 			t.Cleanup(func() {
 				reconcileLookPathOpenConnect, reconcileExecutableOpenConnect, reconcileCommandOpenConnect = previousLookup, previousExe, previousCommand
 			})
-			if err := defaultReconcileTunWave(context.Background(), "openconnect-stop"); err != nil || calls != 1 {
+			if err := defaultReconcileWaveTun(context.Background(), "openconnect-stop"); err != nil || calls != 1 {
 				t.Fatalf("calls=%d error=%v", calls, err)
 			}
 		})
@@ -143,7 +143,7 @@ func TestDefaultReconcileHonorsCancellation(t *testing.T) {
 	t.Cleanup(func() { reconcileLookPathOpenConnect, reconcileCommandOpenConnect = previousLookup, previousCommand })
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := defaultReconcileTunWave(ctx, "openconnect-start"); !errors.Is(err, context.Canceled) {
+	if err := defaultReconcileWaveTun(ctx, "openconnect-start"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancellation lost: %v", err)
 	}
 }

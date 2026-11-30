@@ -16,10 +16,10 @@ import (
 	"syscall"
 	"time"
 
-	"multi-tun/desktop/internal/core/vpncore"
-	"multi-tun/desktop/internal/processidentity"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/processidentity"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
 )
 
 const (

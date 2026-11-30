@@ -10,9 +10,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/session"
-	"multi-tun/desktop/internal/vless/subscription"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/subscription"
 )
 
 func TestDeriveConnectionStatus(t *testing.T) {

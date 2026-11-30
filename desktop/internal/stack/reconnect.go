@@ -11,7 +11,7 @@ import (
 // ReconnectOptions controls single-member recovery via Coordinator.ReconnectMember.
 type ReconnectOptions struct {
 	// RequireTracked refuses to resurrect a tunnel that is no longer present in
-	// active-stack.json (for example after an explicit `tun-wave down` or `stop`).
+	// active-stack.json (for example after an explicit `wave-tun down` or `stop`).
 	RequireTracked bool
 	// ForceStop escalates to SIGKILL if stopping a wedged remnant times out.
 	ForceStop bool

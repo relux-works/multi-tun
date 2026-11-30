@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/dsl"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
 
 func TestConfiguratorDNSTUNCommandsBatchAndLosslessPatching(t *testing.T) {
@@ -44,7 +44,7 @@ func TestConfiguratorDNSTUNCommandsBatchAndLosslessPatching(t *testing.T) {
 	}
 
 	// 1. Read defaults via `dns get`, `tun get`, `query dns.get`, `query tun.get`, `preview`, `guide --with-status`, `schema`
-	code, out, errOut := run("tun-wave", "config", "dns", "get", "--config", cfgPath, "--json")
+	code, out, errOut := run("wave-tun", "config", "dns", "get", "--config", cfgPath, "--json")
 	if code != 0 {
 		t.Fatalf("dns get code=%d stderr=%s", code, errOut)
 	}
@@ -57,7 +57,7 @@ func TestConfiguratorDNSTUNCommandsBatchAndLosslessPatching(t *testing.T) {
 		t.Fatalf("unexpected default direct_resolver view: %v", dr)
 	}
 
-	code, out, errOut = run("tun-wave-configurator", "query", "tun.get", "--config", cfgPath)
+	code, out, errOut = run("wave-tun-configurator", "query", "tun.get", "--config", cfgPath)
 	if code != 0 {
 		t.Fatalf("query tun.get code=%d stderr=%s", code, errOut)
 	}
@@ -115,7 +115,7 @@ func TestConfiguratorDNSTUNCommandsBatchAndLosslessPatching(t *testing.T) {
 			args: []string{"config", "dns", "proxy", "set", "--type", "tls", "--address", "9.9.9.9", "--config", cfgPath, "--no-apply", "--json"},
 		},
 	} {
-		code, out, errOut = run("tun-wave", tc.args...)
+		code, out, errOut = run("wave-tun", tc.args...)
 		if code == 0 {
 			t.Fatalf("%s unexpectedly succeeded: stdout=%s", tc.name, out)
 		}
@@ -132,7 +132,7 @@ func TestConfiguratorDNSTUNCommandsBatchAndLosslessPatching(t *testing.T) {
 	}
 
 	// 3. Valid DNS mutations: set direct resolver with explicit broader subnet, then change address + --clear-route-exclude
-	code, out, errOut = run("tun-wave", "config", "dns", "direct", "set",
+	code, out, errOut = run("wave-tun", "config", "dns", "direct", "set",
 		"--type", "tcp",
 		"--address", "198.51.100.53",
 		"--port", "5353",
@@ -142,14 +142,14 @@ func TestConfiguratorDNSTUNCommandsBatchAndLosslessPatching(t *testing.T) {
 		t.Fatalf("dns direct set failed code=%d stdout=%s stderr=%s", code, out, errOut)
 	}
 	// Changing address alone while 198.51.100.0/24 is still set MUST refuse (invariant check)!
-	code, out, errOut = run("tun-wave", "config", "dns", "direct", "set",
+	code, out, errOut = run("wave-tun", "config", "dns", "direct", "set",
 		"--address", "77.88.8.1",
 		"--config", cfgPath, "--no-apply", "--json")
 	if code == 0 || (!strings.Contains(out, string(dsl.RefusalInvalidDSL)) && !strings.Contains(errOut, string(dsl.RefusalInvalidDSL))) {
 		t.Fatalf("expected refusal when address moves outside explicit route_exclude_cidr: code=%d stdout=%s stderr=%s", code, out, errOut)
 	}
 	// Passing --clear-route-exclude lets it re-derive 77.88.8.1/32 cleanly.
-	code, out, errOut = run("tun-wave", "config", "dns", "direct", "set",
+	code, out, errOut = run("wave-tun", "config", "dns", "direct", "set",
 		"--address", "77.88.8.1",
 		"--clear-route-exclude",
 		"--config", cfgPath, "--no-apply", "--json")
@@ -158,47 +158,47 @@ func TestConfiguratorDNSTUNCommandsBatchAndLosslessPatching(t *testing.T) {
 	}
 
 	// 4. Proxy DNS + DNS strategy + TUN mutations (switching to tcp without --port must auto-default to 53, NOT 853!)
-	code, _, errOut = run("tun-wave", "config", "dns", "proxy", "set",
+	code, _, errOut = run("wave-tun", "config", "dns", "proxy", "set",
 		"--type", "tcp", "--address", "8.8.4.4",
 		"--config", cfgPath, "--no-apply")
 	if code != 0 {
 		t.Fatalf("dns proxy set failed code=%d stderr=%s", code, errOut)
 	}
-	code, _, errOut = run("tun-wave", "config", "dns", "strategy", "set", "ipv4_only",
+	code, _, errOut = run("wave-tun", "config", "dns", "strategy", "set", "ipv4_only",
 		"--config", cfgPath, "--no-apply")
 	if code != 0 {
 		t.Fatalf("dns strategy set failed code=%d stderr=%s", code, errOut)
 	}
-	code, out, errOut = run("tun-wave", "config", "dns", "webkit-flush", "set", "not-a-bool",
+	code, out, errOut = run("wave-tun", "config", "dns", "webkit-flush", "set", "not-a-bool",
 		"--config", cfgPath, "--no-apply", "--json")
 	if code == 0 || !strings.Contains(out, string(dsl.RefusalInvalidDSL)) {
 		t.Fatalf("expected refusal for invalid webkit-flush bool: code=%d stdout=%s stderr=%s", code, out, errOut)
 	}
-	code, _, errOut = run("tun-wave", "config", "dns", "webkit-flush", "set", "true",
+	code, _, errOut = run("wave-tun", "config", "dns", "webkit-flush", "set", "true",
 		"--config", cfgPath, "--no-apply")
 	if code != 0 {
 		t.Fatalf("dns webkit-flush set true failed code=%d stderr=%s", code, errOut)
 	}
-	code, _, errOut = run("tun-wave", "config", "tun", "set",
+	code, _, errOut = run("wave-tun", "config", "tun", "set",
 		"--mtu", "1380", "--stack", "mixed", "--fallback-address", "198.18.10.1/30",
 		"--config", cfgPath, "--no-apply")
 	if code != 0 {
 		t.Fatalf("tun set failed code=%d stderr=%s", code, errOut)
 	}
-	code, _, errOut = run("tun-wave", "config", "tun", "exclude", "add",
+	code, _, errOut = run("wave-tun", "config", "tun", "exclude", "add",
 		"192.0.2.5/24", "198.51.100.0/24",
 		"--config", cfgPath, "--no-apply")
 	if code != 0 {
 		t.Fatalf("tun exclude add failed code=%d stderr=%s", code, errOut)
 	}
 	// Adding same CIDR again with different host bits must deduplicate cleanly.
-	code, _, errOut = run("tun-wave", "config", "tun", "exclude", "add",
+	code, _, errOut = run("wave-tun", "config", "tun", "exclude", "add",
 		"192.0.2.99/24",
 		"--config", cfgPath, "--no-apply")
 	if code != 0 {
 		t.Fatalf("tun exclude add dedup failed code=%d stderr=%s", code, errOut)
 	}
-	code, _, errOut = run("tun-wave", "config", "tun", "exclude", "remove",
+	code, _, errOut = run("wave-tun", "config", "tun", "exclude", "remove",
 		"198.51.100.0/24",
 		"--config", cfgPath, "--no-apply")
 	if code != 0 {
@@ -210,7 +210,7 @@ func TestConfiguratorDNSTUNCommandsBatchAndLosslessPatching(t *testing.T) {
 		{"op":"dns.strategy.set","strategy":"auto"},
 		{"op":"tun.set","stack":"auto"}
 	]`
-	code, out, errOut = run("tun-wave-configurator", "batch", batchAutoJSON, "--config", cfgPath, "--no-apply", "--dry-run", "--json")
+	code, out, errOut = run("wave-tun-configurator", "batch", batchAutoJSON, "--config", cfgPath, "--no-apply", "--dry-run", "--json")
 	if code != 0 {
 		t.Fatalf("batch auto dry-run failed code=%d stdout=%s stderr=%s", code, out, errOut)
 	}
@@ -219,7 +219,7 @@ func TestConfiguratorDNSTUNCommandsBatchAndLosslessPatching(t *testing.T) {
 		{"op":"dns.strategy.set","strategy":"prefer_ipv4"},
 		{"op":"dns.webkit_flush.set","flush_webkit_networking":true}
 	]`
-	code, out, errOut = run("tun-wave-configurator", "batch", batchJSON, "--config", cfgPath, "--no-apply", "--json")
+	code, out, errOut = run("wave-tun-configurator", "batch", batchJSON, "--config", cfgPath, "--no-apply", "--json")
 	if code != 0 {
 		t.Fatalf("batch failed code=%d stdout=%s stderr=%s", code, out, errOut)
 	}
@@ -277,15 +277,15 @@ func TestConfiguratorDNSTUNCommandsBatchAndLosslessPatching(t *testing.T) {
 	}
 
 	// 7. Verify preview, guide --with-status, schema, and validate --strict all reflect new fields cleanly
-	code, out, errOut = run("tun-wave", "config", "preview", "--config", cfgPath, "--json")
+	code, out, errOut = run("wave-tun", "config", "preview", "--config", cfgPath, "--json")
 	if code != 0 || !strings.Contains(out, "77.88.8.1") || !strings.Contains(out, "192.0.2.0/24") {
 		t.Fatalf("preview missing updated DNS/TUN fields: code=%d stdout=%s stderr=%s", code, out, errOut)
 	}
-	code, out, errOut = run("tun-wave", "config", "guide", "--with-status", "--config", cfgPath)
+	code, out, errOut = run("wave-tun", "config", "guide", "--with-status", "--config", cfgPath)
 	if code != 0 || !strings.Contains(out, "77.88.8.1") || !strings.Contains(out, "mtu=1380") {
 		t.Fatalf("guide --with-status missing updated DNS/TUN status: code=%d stdout=%s stderr=%s", code, out, errOut)
 	}
-	code, out, errOut = run("tun-wave", "config", "validate", "--strict", "--config", cfgPath)
+	code, out, errOut = run("wave-tun", "config", "validate", "--strict", "--config", cfgPath)
 	if code != 0 {
 		t.Fatalf("validate --strict failed: code=%d stdout=%s stderr=%s", code, out, errOut)
 	}

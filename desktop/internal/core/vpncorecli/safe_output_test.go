@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"multi-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 )
 
 // Every line the CLI prints goes through the escaping writer: a preparation

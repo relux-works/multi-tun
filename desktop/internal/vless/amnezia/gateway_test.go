@@ -29,7 +29,7 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
 )
 
 const gatewayTestAPIKey = "synthetic-gateway-api-secret"

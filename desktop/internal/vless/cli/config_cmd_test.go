@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/dsl"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
 
 func setupConfiguratorFixture(t *testing.T) string {
@@ -58,16 +58,21 @@ func TestConfiguratorGuideSchemaQueryAndRedaction(t *testing.T) {
 	cfgPath := setupConfiguratorFixture(t)
 	t.Setenv(config.EnvConfigPath, cfgPath)
 
-	// Invoke via tun-wave-configurator symlink name (using TUN_WAVE_CONFIG SSOT without --config!).
-	var stdout, stderr bytes.Buffer
-	app := NewWithName(&stdout, &stderr, "tun-wave-configurator")
+	// Invoke via both wave-tun-configurator and legacy tun-wave-configurator symlink names (using WAVE_TUN_CONFIG SSOT without --config!).
+	for _, prog := range []string{"wave-tun-configurator", "tun-wave-configurator"} {
+		var stdout, stderr bytes.Buffer
+		app := NewWithName(&stdout, &stderr, prog)
 
-	if code := app.Run([]string{"guide", "--with-status"}); code != 0 {
-		t.Fatalf("guide code=%d stderr=%s", code, stderr.String())
+		if code := app.Run([]string{"guide", "--with-status"}); code != 0 {
+			t.Fatalf("%s guide code=%d stderr=%s", prog, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "satisfiesAll") || !strings.Contains(stdout.String(), "labelPrefix") || !strings.Contains(stdout.String(), cfgPath) {
+			t.Fatalf("%s guide missing expected content:\n%s", prog, stdout.String())
+		}
 	}
-	if !strings.Contains(stdout.String(), "satisfiesAll") || !strings.Contains(stdout.String(), "labelPrefix") || !strings.Contains(stdout.String(), cfgPath) {
-		t.Fatalf("guide missing expected content:\n%s", stdout.String())
-	}
+
+	var stdout, stderr bytes.Buffer
+	app := NewWithName(&stdout, &stderr, "wave-tun-configurator")
 
 	stdout.Reset()
 	stderr.Reset()
@@ -117,7 +122,7 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, out, errOut := run("tun-wave", "config", "rule", "upsert",
+	code, out, errOut := run("wave-tun", "config", "rule", "upsert",
 		"--config", cfgPath,
 		"--id", "ru-banks-com",
 		"--when", `satisfiesAll(hasSuffix(".com", ".st"), satisfiesAny(labelPrefix("t-", "banka", "bankb", "fina", "alfa", "finx", "shopa"), contains("banka", "fin-static", "bankb", "fina-online", "finb-online")))`,
@@ -132,8 +137,8 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 		t.Fatal("dry-run mutated config file on disk")
 	}
 
-	// 2. Real atomic upsert via `tun-wave config rule upsert --no-apply`
-	code, out, errOut = run("tun-wave", "config", "rule", "upsert",
+	// 2. Real atomic upsert via `wave-tun config rule upsert --no-apply`
+	code, out, errOut = run("wave-tun", "config", "rule", "upsert",
 		"--config", cfgPath,
 		"--id", "ru-banks-com",
 		"--when", `satisfiesAll(hasSuffix(".com", ".st"), satisfiesAny(labelPrefix("t-", "banka", "bankb", "fina", "alfa", "finx", "shopa"), contains("banka", "fin-static", "bankb", "fina-online", "finb-online")))`,
@@ -150,7 +155,7 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 
 	// 3. Evaluate secure.banka-online.com and secure.fin-static-online.com
 	for _, host := range []string{"secure.banka-online.com", "secure.fin-static-online.com"} {
-		code, out, errOut = run("tun-wave", "config", "eval", host, "--config", cfgPath, "--json")
+		code, out, errOut = run("wave-tun", "config", "eval", host, "--config", cfgPath, "--json")
 		if code != 0 {
 			t.Fatalf("eval %s failed: code=%d err=%s", host, code, errOut)
 		}
@@ -171,17 +176,17 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 		{"op":"catalog.upsert","id":"ai-extra","when":"hasSuffix(\"secret-ai.example\")"},
 		{"op":"guards.upsert","name":"secret-ai","when":"satisfiesAll(ref(\"ai-extra\"), not(ref(\"trusted-us\")))"}
 	]`
-	code, out, errOut = run("tun-wave", "configurator", "batch", batchJSON, "--config", cfgPath, "--no-apply", "--json")
+	code, out, errOut = run("wave-tun", "configurator", "batch", batchJSON, "--config", cfgPath, "--no-apply", "--json")
 	if code != 0 {
 		t.Fatalf("batch failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 
 	// Verify guard rule blocks secret-ai.example on fortinetz/tr, allows on amnezia/us
-	code, out, errOut = run("tun-wave", "config", "eval", "api.secret-ai.example", "--tunnel", "fortinetz/tr", "--config", cfgPath, "--json")
+	code, out, errOut = run("wave-tun", "config", "eval", "api.secret-ai.example", "--tunnel", "fortinetz/tr", "--config", cfgPath, "--json")
 	if code != 0 || !strings.Contains(out, `"action": "reject"`) || !strings.Contains(out, `"blocked": true`) {
 		t.Fatalf("expected reject on fortinetz/tr: code=%d out=%s err=%s", code, out, errOut)
 	}
-	code, out, errOut = run("tun-wave", "config", "eval", "api.secret-ai.example", "--tunnel", "amnezia/us", "--config", cfgPath, "--json")
+	code, out, errOut = run("wave-tun", "config", "eval", "api.secret-ai.example", "--tunnel", "amnezia/us", "--config", cfgPath, "--json")
 	if code != 0 || !strings.Contains(out, `"action": "proxy"`) || !strings.Contains(out, `"blocked": false`) {
 		t.Fatalf("expected proxy on amnezia/us: code=%d out=%s err=%s", code, out, errOut)
 	}
@@ -223,7 +228,7 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 		},
 	}
 	for _, tc := range refusals {
-		code, out, errOut = run("tun-wave", tc.args...)
+		code, out, errOut = run("wave-tun", tc.args...)
 		if code == 0 {
 			t.Fatalf("%s: expected non-zero exit code, got 0 (out=%s)", tc.name, out)
 		}
@@ -237,17 +242,17 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 	}
 
 	// 6. validate --strict and preview --json
-	code, out, errOut = run("tun-wave", "config", "validate", "--strict", "--config", cfgPath, "--json")
+	code, out, errOut = run("wave-tun", "config", "validate", "--strict", "--config", cfgPath, "--json")
 	if code != 0 || !strings.Contains(out, `"valid": true`) {
 		t.Fatalf("validate --strict failed: code=%d out=%s err=%s", code, out, errOut)
 	}
-	code, out, errOut = run("tun-wave", "config", "preview", "--config", cfgPath, "--json")
+	code, out, errOut = run("wave-tun", "config", "preview", "--config", cfgPath, "--json")
 	if code != 0 || !strings.Contains(out, `"type": "logical"`) || !strings.Contains(out, `"domain_regex"`) {
 		t.Fatalf("preview failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 
 	// 7. Delete rule cleanly
-	code, out, errOut = run("tun-wave", "config", "rule", "delete", "--config", cfgPath, "--id", "ru-banks-com", "--no-apply")
+	code, out, errOut = run("wave-tun", "config", "rule", "delete", "--config", cfgPath, "--id", "ru-banks-com", "--no-apply")
 	if code != 0 {
 		t.Fatalf("rule delete failed: code=%d out=%s err=%s", code, out, errOut)
 	}
@@ -277,7 +282,7 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 		t.Fatal(err)
 	}
 	astMutate := `{"op":"rules.upsert","id":"ast-bank","when":{"op":"satisfiesAll","args":[{"op":"hasSuffix","values":[".com"]},{"op":"labelPrefix","values":["banka"]}]},"action":"direct"}`
-	code, out, errOut = run("tun-wave", "config", "mutate", astMutate, "--config", emptyCfgPath, "--no-apply", "--json")
+	code, out, errOut = run("wave-tun", "config", "mutate", astMutate, "--config", emptyCfgPath, "--no-apply", "--json")
 	if code != 0 {
 		t.Fatalf("AST mutate on minimal amnezia config failed: code=%d out=%s err=%s", code, out, errOut)
 	}
@@ -286,7 +291,7 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 		t.Fatalf("lossless edit dropped empty slice or unknown field:\n%s", string(savedRaw))
 	}
 	// Adding a guard when fail_closed was absent MUST preserve default codex protection!
-	code, out, errOut = run("tun-wave", "config", "guard", "upsert", "--name", "custom-ai", "--when", `hasSuffix("custom-ai.example")`, "--config", emptyCfgPath, "--no-apply", "--json")
+	code, out, errOut = run("wave-tun", "config", "guard", "upsert", "--name", "custom-ai", "--when", `hasSuffix("custom-ai.example")`, "--config", emptyCfgPath, "--no-apply", "--json")
 	if code != 0 {
 		t.Fatalf("guard upsert on absent fail_closed failed: code=%d out=%s err=%s", code, out, errOut)
 	}

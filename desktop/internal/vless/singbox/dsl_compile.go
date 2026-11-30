@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/dsl"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
 
 // DSLPreviewRule records the compilation outcome of a single routing or guard DSL rule.

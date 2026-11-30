@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/anyconnect/openconnect"
-	"multi-tun/desktop/internal/diag"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/session"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnect"
+	"github.com/relux-works/wave-tun/desktop/internal/diag"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
 )
 
 // Every command test installs the dependency factory before calling App.Run;
@@ -87,7 +87,7 @@ func TestDoctorTraceCLI(t *testing.T) {
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			var out, errOut bytes.Buffer
-			code := NewWithName(&out, &errOut, "tun-wave").Run(tc.args)
+			code := NewWithName(&out, &errOut, "wave-tun").Run(tc.args)
 			if code != tc.code {
 				t.Fatalf("exit %d want %d\nstdout=%s\nstderr=%s", code, tc.code, out.String(), errOut.String())
 			}

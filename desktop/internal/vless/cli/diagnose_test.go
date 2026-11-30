@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"multi-tun/desktop/internal/core/vpncore"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/subscription"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/subscription"
 )
 
 func TestVPNCoreDiagnosticsPrintRequestSnapshot(t *testing.T) {

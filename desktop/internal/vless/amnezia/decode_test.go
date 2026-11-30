@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"multi-tun/desktop/internal/vless/model"
-	"multi-tun/desktop/internal/vless/subscription"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/subscription"
 )
 
 const testUUID = "11111111-2222-3333-4444-555555555555"

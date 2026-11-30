@@ -12,12 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/core/vpncore"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/model"
-	"multi-tun/desktop/internal/vless/session"
-	"multi-tun/desktop/internal/vless/singbox"
-	"multi-tun/desktop/internal/vless/subscription"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/singbox"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/subscription"
 )
 
 func installReconcileState(t *testing.T, current *session.CurrentSession, desired *singbox.OverlayDNS) {
@@ -95,7 +95,7 @@ func TestReconcilePreservesCachedAmneziaUSAcrossOverlayTransitions(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			f := installAmneziaFake(t)
 			path, cfg := setupAmneziaConfig(t)
-			f.items["tun-wave/amnezia/key"] = cliAWGExport(t, syntheticAWGKey(1))
+			f.items["wave-tun/amnezia/key"] = cliAWGExport(t, syntheticAWGKey(1))
 			snapshot, err := refreshAmneziaSource(cfg)
 			if err != nil {
 				t.Fatal(err)
@@ -262,7 +262,7 @@ func TestReconcileRetainsProfileSelectorWithoutAlias(t *testing.T) {
 			t.Cleanup(func() { refreshSourceFunc = oldRefresh })
 			args := []string{"reconcile", "--force", "--config", path}
 			if tc == "default-config" {
-				t.Setenv("TUN_WAVE_CONFIG", path)
+				t.Setenv("WAVE_TUN_CONFIG", path)
 				args = []string{"reconcile", "--force"}
 			}
 			var stdout, stderr bytes.Buffer

@@ -1,6 +1,6 @@
 # macOS Deploy Script
 
-`deploy-multi-tun.sh` installs or updates `multi-tun` on another Mac from git.
+`deploy-multi-tun.sh` installs or updates **WaveTun** (`wave-tun`, `https://github.com/relux-works/wave-tun`) on another Mac from git.
 It is safe to commit because it contains no tunnel credentials.
 
 Do not commit live tunnel configs. The local config bundle paths below are
@@ -13,7 +13,7 @@ Portable bundle layout:
 
 ```text
 config/
-  vless-tun/config.json
+  wave-tun/config.json   # (or legacy tun-wave/config.json / vless-tun/config.json)
   openconnect-tun/config.json
 deploy-multi-tun.sh
 README.md
@@ -47,7 +47,7 @@ The old `~/.config/multi-tun` config directory is legacy. By default the deploy
 script archives it to `~/.config/multi-tun.legacy-bak-<timestamp>` so the active
 target Mac config surface contains only:
 
-- `~/.config/vless-tun/config.json`
+- `~/.config/wave-tun/config.json` (with zero-downtime fallback to `~/.config/tun-wave/config.json` and `~/.config/vless-tun/config.json`)
 - `~/.config/openconnect-tun/config.json`
 
 OpenConnect auth values are intentionally not exported. The copied config keeps

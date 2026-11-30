@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"multi-tun/android/ops/androidreleasecli"
+	"github.com/relux-works/wave-tun/android/ops/androidreleasecli"
 )
 
 func main() {

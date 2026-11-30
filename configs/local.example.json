@@ -8,12 +8,12 @@
       "source": {
         "mode": "amnezia",
         "keychain": {
-          "service": "tun-wave",
-          "fallback_service": "multi-tun",
+          "service": "wave-tun",
+          "fallback_service": "tun-wave",
           "account": "amnezia/key"
         }
       },
-      "cache_dir": ".cache/tun-wave/amnezia",
+      "cache_dir": ".cache/wave-tun/amnezia",
       "artifacts": {
         "singbox_config_path": "configs/generated/sing-box_amnezia.json"
       },

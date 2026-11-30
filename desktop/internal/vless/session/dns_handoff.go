@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"multi-tun/desktop/internal/core/vpncore"
-	"multi-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 )
 
 const (

@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"multi-tun/internal/keychain"
+	"github.com/relux-works/wave-tun/internal/keychain"
 )
 
 const (

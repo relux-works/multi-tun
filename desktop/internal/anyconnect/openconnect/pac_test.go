@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcfg"
 	"io"
-	"multi-tun/desktop/internal/anyconnect/openconnectcfg"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -851,7 +851,7 @@ function FindProxyForURL(url,host){return "PROXY upstream.example:8080";}`
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{upstream, `host.toLowerCase() === "portal.corp-a.ru"`, `dnsDomainIs(host.toLowerCase(), ".corp-a.ru")`, `host.toLowerCase() === "corp-a.ru"`, `return "PROXY 10.73.1.2:8080; DIRECT"`, `return __tun_wave_upstream_FindProxyForURL(url, host);`} {
+	for _, want := range []string{upstream, `host.toLowerCase() === "portal.corp-a.ru"`, `dnsDomainIs(host.toLowerCase(), ".corp-a.ru")`, `host.toLowerCase() === "corp-a.ru"`, `return "PROXY 10.73.1.2:8080; DIRECT"`, `return __wave_tun_upstream_FindProxyForURL(url, host);`} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("missing %q in %s", want, script)
 		}

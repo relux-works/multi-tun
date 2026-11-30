@@ -1,4 +1,6 @@
-# multi-tun Specification
+# WaveTun (`wave-tun`) Specification
+
+> **Repository:** [`github.com/relux-works/wave-tun`](https://github.com/relux-works/wave-tun) (formerly `multi-tun` / `tun-wave`). Canonical CLI binary is `wave-tun` (with `wave-tun-configurator` symlink) and canonical config is `~/.config/wave-tun/config.json` (`$WAVE_TUN_CONFIG`), with zero-downtime fallback to `~/.config/tun-wave/config.json` (`$TUN_WAVE_CONFIG`), `~/.config/vless-tun/config.json` (`$VLESS_TUN_CONFIG`), and compatibility symlinks `{tun-wave,tun-wave-configurator,vless-tun} -> wave-tun`. See [`docs/SPLIT_HORIZON_ARCHITECTURE.md`](docs/SPLIT_HORIZON_ARCHITECTURE.md) for the current split-horizon DNS, composite DSL, auto-reconnect, and Network Extension coexistence specification.
 
 ## Problem
 
@@ -26,7 +28,7 @@ Build local CLIs and agent guidance that can:
 ### Subscription Handling
 
 - Load a live subscription URL from gitignored local config.
-- Allow lifecycle commands to override `current.server` and `current.profile` with positional `server [profile]` arguments while keeping `~/.config/vless-tun/config.json` as the no-argument default.
+- Allow lifecycle commands to override `current.server` and `current.profile` with positional `server [profile]` arguments while keeping `~/.config/wave-tun/config.json` (with zero-downtime fallback to `~/.config/tun-wave/config.json` and `~/.config/vless-tun/config.json`) as the no-argument default.
 - Allow `openconnect-tun start|reconnect` to override `default.server_url` and `default.profile` with positional `server [profile]` arguments while keeping `~/.config/openconnect-tun/config.json` as the no-argument default.
 - Allow configured OpenConnect server/profile aliases, where `servers.<alias>.server_url` is the real ASA endpoint and `servers.<alias>.profiles.<profile_alias>.name` is the real AnyConnect profile label.
 - Support plaintext payloads and base64 payloads.
@@ -86,8 +88,8 @@ Build local CLIs and agent guidance that can:
 
 ### CLI
 
-- `setup`: scaffold `~/.config/vless-tun/config.json` by default using the preferred config schema
-- `init`: create `~/.config/vless-tun/config.json` by default
+- `setup`: scaffold `~/.config/wave-tun/config.json` by default using the preferred config schema (preserving existing `~/.config/tun-wave/config.json` or `~/.config/vless-tun/config.json` when present)
+- `init`: create `~/.config/wave-tun/config.json` by default
 - `refresh`: fetch and cache subscription
 - `list`: inspect cached profiles for the selected configured server
 - `set-current`: persist only local `current.server` and `current.profile` aliases; accept both `server alias` and `server/alias`; profile may be omitted when the selected server has a `default` profile or exactly one profile

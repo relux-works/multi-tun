@@ -32,7 +32,7 @@ const (
 	OpRef         Op = "ref"
 )
 
-// Expr is a validated AST node in the TunWave predicate DSL.
+// Expr is a validated AST node in the WaveTun predicate DSL.
 // A resolved Expr may still retain RefID provenance when expanded from a catalog ref.
 type Expr struct {
 	Op     Op       `json:"op"`

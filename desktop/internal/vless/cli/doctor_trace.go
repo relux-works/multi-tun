@@ -16,11 +16,11 @@ import (
 	"strings"
 	"time"
 
-	"multi-tun/desktop/internal/anyconnect/openconnect"
-	"multi-tun/desktop/internal/core/vpncore"
-	"multi-tun/desktop/internal/diag"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/session"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnect"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/diag"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
 )
 
 // This single factory is replaced by CLI tests. Building dependencies does not
@@ -431,7 +431,7 @@ func (a *App) runDoctor(args []string) int {
 		return 2
 	}
 	if fs.NArg() != 0 {
-		fmt.Fprintln(a.stderr, "usage: tun-wave doctor [--config path] [--json]")
+		fmt.Fprintf(a.stderr, "usage: %s doctor [--config path] [--json]\n", a.programName)
 		return 2
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -463,7 +463,7 @@ func (a *App) runTrace(args []string) int {
 		return 2
 	}
 	if fs.NArg() != 1 || *timeout <= 0 {
-		fmt.Fprintln(a.stderr, "usage: tun-wave trace [--config path] [--json] [--timeout duration] [--http-scheme https|http] [--no-http] <host>")
+		fmt.Fprintf(a.stderr, "usage: %s trace [--config path] [--json] [--timeout duration] [--http-scheme https|http] [--no-http] <host>\n", a.programName)
 		return 2
 	}
 	if _, _, err := diag.ParseTraceTarget(fs.Arg(0), *scheme); err != nil {

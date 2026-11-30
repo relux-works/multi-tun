@@ -1,4 +1,4 @@
-module multi-tun
+module github.com/relux-works/wave-tun
 
 go 1.25.0
 

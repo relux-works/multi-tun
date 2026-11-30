@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"multi-tun/desktop/internal/core/failclosed"
+	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
 )
 
 // failClosedStatePathVPNCore persists the accepted fail-closed state across

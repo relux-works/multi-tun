@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
 )
 
 func TestRenderPreservesVLESSPQEncryptionAndRealityOptions(t *testing.T) {

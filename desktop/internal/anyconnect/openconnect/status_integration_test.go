@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/anyconnect/openconnect"
-	"multi-tun/desktop/internal/anyconnect/openconnectcli"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnect"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcli"
 )
 
 func TestStatusCancelsHangingCiscoStateProbeAndShowsLiveSession(t *testing.T) {

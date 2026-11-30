@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
 )
 
 // The session log header records the stable alias mapping, provider identity, reason, and snapshot timestamp.

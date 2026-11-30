@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"multi-tun/desktop/internal/core/ifaceaudit"
+	"github.com/relux-works/wave-tun/desktop/internal/core/ifaceaudit"
 )
 
 // This proves vpn-core wires the read-only interfaces command through injected interface, route, and claim seams without executing a host command.

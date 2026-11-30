@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"multi-tun/desktop/internal/anyconnect/openconnect"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/subscription"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnect"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/subscription"
 )
 
 type App struct {
@@ -28,7 +28,7 @@ func New(stdout, stderr io.Writer) *App {
 
 func NewWithName(stdout, stderr io.Writer, programName string) *App {
 	if strings.TrimSpace(programName) == "" {
-		programName = "tun-wave"
+		programName = "wave-tun"
 	}
 	return &App{
 		stdout:      stdout,
@@ -37,8 +37,12 @@ func NewWithName(stdout, stderr io.Writer, programName string) *App {
 	}
 }
 
+func isConfiguratorProgramName(name string) bool {
+	return strings.EqualFold(name, "wave-tun-configurator") || strings.EqualFold(name, "tun-wave-configurator")
+}
+
 func (a *App) Run(args []string) int {
-	if strings.EqualFold(a.programName, "tun-wave-configurator") {
+	if isConfiguratorProgramName(a.programName) {
 		if len(args) > 0 && (args[0] == "config" || args[0] == "configurator") {
 			return a.runConfig(args[1:])
 		}
@@ -212,7 +216,7 @@ func (a *App) runSetup(args []string) int {
 		fmt.Fprintf(a.stdout, "default_profile_selector: %s\n", effective.DefaultProfileSelector())
 	}
 	if effective.SourceMode() == config.SourceModeAmnezia {
-		fmt.Fprintln(a.stdout, "Store your key with tun-wave auth amnezia (interactive, --stdin or --clipboard).")
+		fmt.Fprintf(a.stdout, "Store your key with %s auth amnezia (interactive, --stdin or --clipboard).\n", a.programName)
 	} else if strings.Contains(effective.SourceURL(), "REPLACE_ME") {
 		fmt.Fprintln(a.stdout, "source.url still has placeholder value; edit the file or rerun with --source-url")
 	}
@@ -558,7 +562,11 @@ func resolvePositionalConfigPath(path string) string {
 	}
 
 	candidate := filepath.Join(filepath.Dir(config.DefaultPath()), path)
-	for _, dir := range []string{filepath.Dir(config.DefaultPath()), filepath.Dir(config.LegacyGlobalConfigPath())} {
+	for _, dir := range []string{
+		filepath.Dir(config.DefaultPath()),
+		filepath.Dir(config.LegacyTunWaveGlobalConfigPath()),
+		filepath.Dir(config.LegacyGlobalConfigPath()),
+	} {
 		base := filepath.Join(dir, path)
 		for _, name := range []string{base, base + ".json"} {
 			if name != base && filepath.Ext(path) != "" {
@@ -576,7 +584,7 @@ func resolvePositionalConfigPath(path string) string {
 }
 
 func (a *App) printUsage() {
-	fmt.Fprintln(a.stdout, "tun-wave is the multi-protocol combine CLI for VLESS, Xray, and Amnezia VPN.")
+	fmt.Fprintln(a.stdout, "wave-tun (WaveTun) is the multi-protocol combine CLI for VLESS, Xray, and Amnezia VPN.")
 	fmt.Fprintln(a.stdout)
 	fmt.Fprintln(a.stdout, "Usage:")
 	fmt.Fprintf(a.stdout, "  %s setup [--config path | config] [--server name] [--config-profile name] [--source-url URL] [--source-mode proxy|direct|amnezia] [--profile selector] [--force]\n", a.programName)
@@ -604,16 +612,16 @@ func (a *App) printUsage() {
 	fmt.Fprintln(a.stdout)
 	fmt.Fprintln(a.stdout, "Aliases:")
 	fmt.Fprintf(a.stdout, "  %s configurator ... -> %s config ...\n", a.programName, a.programName)
-	fmt.Fprintln(a.stdout, "  tun-wave-configurator symlink invokes the configurator directly.")
+	fmt.Fprintln(a.stdout, "  wave-tun-configurator (or legacy tun-wave-configurator) symlink invokes the configurator directly.")
 	fmt.Fprintf(a.stdout, "  %s auth amnezia [--stdin | --clipboard | --check | --delete]\n", a.programName)
-	fmt.Fprintln(a.stdout, "  vless-tun symlink compatibility uses the same CLI.")
+	fmt.Fprintln(a.stdout, "  tun-wave and vless-tun symlink compatibility uses the same CLI.")
 	fmt.Fprintln(a.stdout, "  run, connect -> start")
 	fmt.Fprintln(a.stdout, "  disconnect -> stop")
 	fmt.Fprintln(a.stdout)
 	fmt.Fprintln(a.stdout, "Config:")
-	fmt.Fprintln(a.stdout, "  Default: ~/.config/tun-wave/config.json (fallback ~/.config/vless-tun/config.json).")
+	fmt.Fprintln(a.stdout, "  Default: ~/.config/wave-tun/config.json (fallback ~/.config/tun-wave/config.json, ~/.config/vless-tun/config.json).")
 	fmt.Fprintln(a.stdout, "  Lifecycle command positionals override current.server/current.profile; reconnect, stop, and diagnose tunnel scan all configured session caches.")
-	fmt.Fprintln(a.stdout, "  TUN_WAVE_CONFIG (or VLESS_TUN_CONFIG) overrides the default; --config selects a file.")
+	fmt.Fprintln(a.stdout, "  WAVE_TUN_CONFIG (or TUN_WAVE_CONFIG / VLESS_TUN_CONFIG) overrides the default; --config selects a file.")
 	fmt.Fprintln(a.stdout, "  setup/init still accept one positional config path for bootstrapping.")
 }
 

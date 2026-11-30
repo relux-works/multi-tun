@@ -12,8 +12,8 @@ import (
 	"syscall"
 	"time"
 
-	"multi-tun/desktop/internal/sshproxy/config"
-	"multi-tun/desktop/internal/sshproxy/session"
+	"github.com/relux-works/wave-tun/desktop/internal/sshproxy/config"
+	"github.com/relux-works/wave-tun/desktop/internal/sshproxy/session"
 )
 
 type App struct {

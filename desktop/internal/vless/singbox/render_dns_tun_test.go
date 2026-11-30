@@ -9,9 +9,9 @@ import (
 	"slices"
 	"testing"
 
-	"multi-tun/desktop/internal/core/vpncore"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
 )
 
 func TestRenderDeclarativeDirectDNSProxyDNSTUNAndProcesses(t *testing.T) {

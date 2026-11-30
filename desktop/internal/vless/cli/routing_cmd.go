@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"multi-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 )
 
 func (a *App) runRouting(cmd string, args []string) int {

@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"strings"
 
-	"multi-tun/desktop/internal/vless/dsl"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
 
 const (
@@ -636,7 +636,7 @@ func WriteRawAtomic0600(path string, data []byte) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".tun-wave-config-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".wave-tun-config-*.tmp")
 	if err != nil {
 		return err
 	}

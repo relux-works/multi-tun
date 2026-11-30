@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"multi-tun/desktop/internal/anyconnect/openconnect"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnect"
 )
 
 func TestStatusRuntimeProbeErrorHasNoFalseStateVerdict(t *testing.T) {

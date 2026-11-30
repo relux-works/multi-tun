@@ -8,14 +8,14 @@ import (
 	"time"
 )
 
-var reconcileTunWaveOpenConnect = defaultReconcileTunWave
+var reconcileWaveTunOpenConnect = defaultReconcileWaveTun
 var reconcileLookPathOpenConnect = exec.LookPath
 var reconcileExecutableOpenConnect = os.Executable
 var reconcileCommandOpenConnect = exec.CommandContext
 
 // Reconciliation is optional for standalone openconnect-tun installations.
-func defaultReconcileTunWave(ctx context.Context, reason string) error {
-	binary := resolveTunWaveForReconcile()
+func defaultReconcileWaveTun(ctx context.Context, reason string) error {
+	binary := resolveWaveTunForReconcile()
 	if binary == "" {
 		return nil
 	}
@@ -28,14 +28,14 @@ func defaultReconcileTunWave(ctx context.Context, reason string) error {
 	return cmd.Run()
 }
 
-func resolveTunWaveForReconcile() string {
-	for _, name := range []string{"tun-wave", "vless-tun"} {
+func resolveWaveTunForReconcile() string {
+	for _, name := range []string{"wave-tun", "tun-wave", "vless-tun"} {
 		if path, err := reconcileLookPathOpenConnect(name); err == nil {
 			return path
 		}
 	}
 	if executable, err := reconcileExecutableOpenConnect(); err == nil {
-		for _, name := range []string{"tun-wave", "vless-tun", "../vless-tun/vless-tun"} {
+		for _, name := range []string{"wave-tun", "tun-wave", "vless-tun", "../vless-tun/vless-tun"} {
 			if path, err := reconcileLookPathOpenConnect(filepath.Join(filepath.Dir(executable), name)); err == nil {
 				return path
 			}

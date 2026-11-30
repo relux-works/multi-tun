@@ -16,10 +16,10 @@ import (
 
 	"golang.org/x/term"
 
-	"multi-tun/desktop/internal/vless/amnezia"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/model"
-	"multi-tun/desktop/internal/vless/subscription"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/amnezia"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/subscription"
 )
 
 // Tests replace these hooks before running a command; no host credential or
@@ -35,7 +35,7 @@ var (
 
 func (a *App) runAuth(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(a.stderr, "Usage: tun-wave auth <server|amnezia|migrate> [--stdin | --clipboard | --check | --delete]")
+		fmt.Fprintf(a.stderr, "Usage: %s auth <server|amnezia|migrate> [--stdin | --clipboard | --check | --delete]\n", a.programName)
 		return 2
 	}
 	if args[0] == "migrate" {
@@ -43,7 +43,7 @@ func (a *App) runAuth(args []string) int {
 	}
 	targetServer := strings.TrimSpace(args[0])
 	if strings.HasPrefix(targetServer, "-") {
-		fmt.Fprintln(a.stderr, "Usage: tun-wave auth <server|amnezia|migrate> [--stdin | --clipboard | --check | --delete]")
+		fmt.Fprintf(a.stderr, "Usage: %s auth <server|amnezia|migrate> [--stdin | --clipboard | --check | --delete]\n", a.programName)
 		return 2
 	}
 	fs := flag.NewFlagSet("auth "+targetServer, flag.ContinueOnError)
@@ -68,7 +68,7 @@ func (a *App) runAuth(args []string) int {
 				fmt.Fprintln(a.stderr, warning)
 				return 2
 			}
-			fmt.Fprintf(a.stdout, "Usage: tun-wave auth %s [--stdin | --clipboard | --check | --delete] [--service name] [--fallback-service name] [--account name] [--allow-placeholder]\n", targetServer)
+			fmt.Fprintf(a.stdout, "Usage: %s auth %s [--stdin | --clipboard | --check | --delete] [--service name] [--fallback-service name] [--account name] [--allow-placeholder]\n", a.programName, targetServer)
 			return 0
 		}
 		fmt.Fprintln(a.stderr, "Invalid auth flags. "+warning)
@@ -259,7 +259,7 @@ func (a *App) runAuthMigrate(args []string) int {
 		}
 		if eff, _, eerr := cfg.Effective(config.SelectionOptions{Server: name, AllowMissingProfile: true}); eerr == nil && eff.CacheDir != "" {
 			if snap, lerr := subscription.LoadCache(eff.CacheDir); lerr == nil {
-				ref := "keychain://" + firstNonEmptyLocal(srv.Source.Auth.Service, "tun-wave") + "/" + record
+				ref := "keychain://" + firstNonEmptyLocal(srv.Source.Auth.Service, amnezia.DefaultKeychainService) + "/" + record
 				if snap.SourceURL != ref || snap.Raw != "" {
 					snap.SourceURL = ref
 					snap.Raw = ""

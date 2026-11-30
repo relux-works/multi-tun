@@ -5,8 +5,8 @@ import (
 	"net/netip"
 	"testing"
 
-	"multi-tun/desktop/internal/core/failclosed"
-	"multi-tun/desktop/internal/vless/dsl"
+	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
 
 func TestEvaluateSingBoxLogicalAndRegexAndRejectRules(t *testing.T) {

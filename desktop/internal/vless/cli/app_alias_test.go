@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/session"
-	"multi-tun/desktop/internal/vless/subscription"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/subscription"
 )
 
 func TestStartAlias_UsesStartFailurePrefix(t *testing.T) {
@@ -61,7 +61,7 @@ func TestCommandConfigPathResolvesRelativeNameUnderConfigDir(t *testing.T) {
 		t.Fatalf("commandConfigPath() error = %v", err)
 	}
 
-	want := filepath.Join(configRoot, "tun-wave", "fortinet.json")
+	want := filepath.Join(configRoot, "wave-tun", "fortinet.json")
 	if got != want {
 		t.Fatalf("commandConfigPath() = %q, want %q", got, want)
 	}
@@ -83,8 +83,9 @@ func TestCommandConfigPathLegacyFallbackAndCanonicalPrecedence(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", root)
 	legacy := filepath.Join(root, "vless-tun", "example.json")
-	canonical := filepath.Join(root, "tun-wave", "example.json")
-	for _, path := range []string{legacy, canonical} {
+	legacyTunWave := filepath.Join(root, "tun-wave", "example.json")
+	canonical := filepath.Join(root, "wave-tun", "example.json")
+	for _, path := range []string{legacy, legacyTunWave, canonical} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)
 		}

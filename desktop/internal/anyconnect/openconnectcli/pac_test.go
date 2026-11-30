@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"multi-tun/desktop/internal/anyconnect/openconnectcfg"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcfg"
 )
 
 // Claim: resolvePAC passes a URL through, loads a file or inline script as

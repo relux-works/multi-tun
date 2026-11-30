@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/model"
-	"multi-tun/desktop/internal/vless/singbox"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/singbox"
 )
 
 func TestSingBoxConfigSecurityRejectsEscapes(t *testing.T) {

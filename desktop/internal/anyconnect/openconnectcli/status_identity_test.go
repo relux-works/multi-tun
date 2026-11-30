@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/anyconnect/openconnect"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnect"
 )
 
 // Persistent lookup failures expose the saved recovery context as unknown and fail status without altering the record; healthy status retains its exact output.

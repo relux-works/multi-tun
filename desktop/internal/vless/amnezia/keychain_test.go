@@ -97,11 +97,12 @@ func TestKeychainSpecNormalize(t *testing.T) {
 		in   KeychainSpec
 		want KeychainSpec
 	}{
-		{"defaults", KeychainSpec{}, KeychainSpec{"tun-wave", "multi-tun", "amnezia/key"}},
+		{"defaults", KeychainSpec{}, KeychainSpec{"wave-tun", "tun-wave", "amnezia/key"}},
 		{"custom", KeychainSpec{"primary", "legacy", "key"}, KeychainSpec{"primary", "legacy", "key"}},
-		{"dash disables", KeychainSpec{FallbackService: "-"}, KeychainSpec{"tun-wave", "tun-wave", "amnezia/key"}},
-		{"same disables", KeychainSpec{FallbackService: "tun-wave"}, KeychainSpec{"tun-wave", "tun-wave", "amnezia/key"}},
-		{"default fallback equals primary", KeychainSpec{Service: "multi-tun"}, KeychainSpec{"multi-tun", "multi-tun", "amnezia/key"}},
+		{"dash disables", KeychainSpec{FallbackService: "-"}, KeychainSpec{"wave-tun", "wave-tun", "amnezia/key"}},
+		{"same disables", KeychainSpec{FallbackService: "wave-tun"}, KeychainSpec{"wave-tun", "wave-tun", "amnezia/key"}},
+		{"tun-wave primary falls back to multi-tun", KeychainSpec{Service: "tun-wave"}, KeychainSpec{"tun-wave", "multi-tun", "amnezia/key"}},
+		{"legacy multi-tun primary disables fallback", KeychainSpec{Service: "multi-tun"}, KeychainSpec{"multi-tun", "multi-tun", "amnezia/key"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := tc.in.Normalize()
@@ -126,9 +127,11 @@ func TestLookupKeyPrimaryAndFallback(t *testing.T) {
 		calls   []commandCall
 	}{
 		{"primary", KeychainSpec{}, []CommandResult{{Stdout: []byte(" \tprimary-secret\r\n")}},
-			KeychainResult{"primary-secret", "tun-wave", "amnezia/key", false}, []commandCall{findCall("tun-wave", "amnezia/key")}},
-		{"fallback", KeychainSpec{}, []CommandResult{missingResult(), {Stdout: []byte(" fallback-secret\n")}},
-			KeychainResult{"fallback-secret", "multi-tun", "amnezia/key", true}, []commandCall{findCall("tun-wave", "amnezia/key"), findCall("multi-tun", "amnezia/key")}},
+			KeychainResult{"primary-secret", "wave-tun", "amnezia/key", false}, []commandCall{findCall("wave-tun", "amnezia/key")}},
+		{"fallback tun-wave", KeychainSpec{}, []CommandResult{missingResult(), {Stdout: []byte(" fallback-secret\n")}},
+			KeychainResult{"fallback-secret", "tun-wave", "amnezia/key", true}, []commandCall{findCall("wave-tun", "amnezia/key"), findCall("tun-wave", "amnezia/key")}},
+		{"fallback multi-tun", KeychainSpec{}, []CommandResult{missingResult(), missingResult(), {Stdout: []byte(" legacy-secret\n")}},
+			KeychainResult{"legacy-secret", "multi-tun", "amnezia/key", true}, []commandCall{findCall("wave-tun", "amnezia/key"), findCall("tun-wave", "amnezia/key"), findCall("multi-tun", "amnezia/key")}},
 		{"custom", KeychainSpec{"current", "legacy", "account"}, []CommandResult{missingResult(), {Stdout: []byte("custom-secret")}},
 			KeychainResult{"custom-secret", "legacy", "account", true}, []commandCall{findCall("current", "account"), findCall("legacy", "account")}},
 	} {
@@ -163,7 +166,7 @@ func TestLookupKeyNotFoundClassification(t *testing.T) {
 			if !got.UsedFallback || got.Secret != "fallback-secret" {
 				t.Fatal("recognized not-found did not use fallback")
 			}
-			fake.assertCalls(t, findCall("tun-wave", "amnezia/key"), findCall("multi-tun", "amnezia/key"))
+			fake.assertCalls(t, findCall("wave-tun", "amnezia/key"), findCall("tun-wave", "amnezia/key"))
 		})
 	}
 }
@@ -204,22 +207,23 @@ func TestLookupKeyFailsClosedWithoutFallback(t *testing.T) {
 					}
 				}
 			}
-			fake.assertCalls(t, findCall("tun-wave", "amnezia/key"))
+			fake.assertCalls(t, findCall("wave-tun", "amnezia/key"))
 		})
 	}
 }
 
 func TestLookupKeyMissingAndDisabledFallback(t *testing.T) {
 	t.Parallel()
-	for _, spec := range []KeychainSpec{{}, {FallbackService: "-"}, {FallbackService: "tun-wave"}, {Service: "multi-tun"}, (KeychainSpec{FallbackService: "-"}).Normalize()} {
+	for _, spec := range []KeychainSpec{{}, {FallbackService: "-"}, {FallbackService: "wave-tun"}, {Service: "tun-wave"}, {Service: "multi-tun"}, (KeychainSpec{FallbackService: "-"}).Normalize()} {
 		normalized := spec.Normalize()
-		results := []CommandResult{missingResult()}
-		calls := []commandCall{findCall(normalized.Service, normalized.Account)}
-		fallback := normalized.FallbackService != "" && normalized.FallbackService != normalized.Service
-		if fallback {
-			results = append(results, missingResult())
-			calls = append(calls, findCall(normalized.FallbackService, normalized.Account))
+		services := normalized.lookupServices()
+		results := make([]CommandResult, len(services))
+		calls := make([]commandCall, len(services))
+		for i, svc := range services {
+			results[i] = missingResult()
+			calls[i] = findCall(svc, normalized.Account)
 		}
+		fallback := len(services) > 1
 		store, fake := fakeStore(t, results...)
 		got, err := store.LookupKey(context.Background(), spec)
 		requireCode(t, err, CodeKeyMissing)
@@ -244,10 +248,10 @@ func TestLookupKeyFallbackRefusals(t *testing.T) {
 		store, fake := fakeStore(t, missingResult(), tc.result)
 		got, err := store.LookupKey(context.Background(), KeychainSpec{})
 		requireCode(t, err, tc.code)
-		if !got.UsedFallback || got.Service != "multi-tun" || got.Secret != "" {
+		if !got.UsedFallback || got.Service != "tun-wave" || got.Secret != "" {
 			t.Fatal("fallback failure has incorrect metadata")
 		}
-		fake.assertCalls(t, findCall("tun-wave", "amnezia/key"), findCall("multi-tun", "amnezia/key"))
+		fake.assertCalls(t, findCall("wave-tun", "amnezia/key"), findCall("tun-wave", "amnezia/key"))
 	}
 }
 
@@ -258,10 +262,10 @@ func TestStoreKeyCommandContract(t *testing.T) {
 		options StoreOptions
 		line    string
 	}{
-		{"defaults", StoreOptions{Secret: " \tsecret\r\n"}, "add-generic-password -a \"amnezia/key\" -s \"tun-wave\" -l \"tun-wave (amnezia/key)\" -T /usr/bin/security -X 736563726574\n"},
+		{"defaults", StoreOptions{Secret: " \tsecret\r\n"}, "add-generic-password -a \"amnezia/key\" -s \"wave-tun\" -l \"wave-tun (amnezia/key)\" -T /usr/bin/security -X 736563726574\n"},
 		{"custom", StoreOptions{Service: "custom service", Account: "custom account", Label: "Custom label", Secret: "\x00é\n'\"\\$()"}, "add-generic-password -a \"custom account\" -s \"custom service\" -l \"Custom label\" -T /usr/bin/security -X 00c3a90a27225c242829\n"},
 		{"metadata literals", StoreOptions{Service: `team\service`, Account: "account; $() `cmd`", Label: `label\path`, Secret: "secret"}, "add-generic-password -a \"account; $() `cmd`\" -s \"team\\\\service\" -l \"label\\\\path\" -T /usr/bin/security -X 736563726574\n"},
-		{"allowed placeholder", StoreOptions{Secret: PlaceholderKey, AllowPlaceholder: true}, "add-generic-password -a \"amnezia/key\" -s \"tun-wave\" -l \"tun-wave (amnezia/key)\" -T /usr/bin/security -X " + hex.EncodeToString([]byte(PlaceholderKey)) + "\n"},
+		{"allowed placeholder", StoreOptions{Secret: PlaceholderKey, AllowPlaceholder: true}, "add-generic-password -a \"amnezia/key\" -s \"wave-tun\" -l \"wave-tun (amnezia/key)\" -T /usr/bin/security -X " + hex.EncodeToString([]byte(PlaceholderKey)) + "\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, deleteResult := range []CommandResult{{}, missingResult(), {ExitCode: 1, Stderr: []byte("could not be found in the keychain")}} {
@@ -269,7 +273,7 @@ func TestStoreKeyCommandContract(t *testing.T) {
 				requireCode(t, store.StoreKey(context.Background(), tc.options), "")
 				service, account := tc.options.Service, tc.options.Account
 				if service == "" {
-					service = "tun-wave"
+					service = "wave-tun"
 				}
 				if account == "" {
 					account = "amnezia/key"
@@ -329,10 +333,10 @@ func TestStoreKeyFailuresAndPartialEffects(t *testing.T) {
 	} {
 		for _, failOnWrite := range []bool{false, true} {
 			results := []CommandResult{bad}
-			calls := []commandCall{deleteCall("tun-wave", "amnezia/key")}
+			calls := []commandCall{deleteCall("wave-tun", "amnezia/key")}
 			if failOnWrite {
 				results = []CommandResult{{}, bad}
-				calls = append(calls, commandCall{name: "/usr/bin/security", args: []string{"-i"}, stdin: []byte("add-generic-password -a \"amnezia/key\" -s \"tun-wave\" -l \"tun-wave (amnezia/key)\" -T /usr/bin/security -X " + hex.EncodeToString([]byte(secret)) + "\n")})
+				calls = append(calls, commandCall{name: "/usr/bin/security", args: []string{"-i"}, stdin: []byte("add-generic-password -a \"amnezia/key\" -s \"wave-tun\" -l \"wave-tun (amnezia/key)\" -T /usr/bin/security -X " + hex.EncodeToString([]byte(secret)) + "\n")})
 			}
 			store, fake := fakeStore(t, results...)
 			err := store.StoreKey(context.Background(), StoreOptions{Secret: secret})
@@ -350,12 +354,12 @@ func TestStoreKeyFailuresAndPartialEffects(t *testing.T) {
 func TestStoreKeyCommandSizeLimit(t *testing.T) {
 	t.Parallel()
 	// An independent literal command pins the macOS parser's buffer boundary.
-	prefix := "add-generic-password -a \"amnezia/key\" -s \"tun-wave\" -l \""
+	prefix := "add-generic-password -a \"amnezia/key\" -s \"wave-tun\" -l \""
 	suffix := "\" -T /usr/bin/security -X 78\n"
 	label := strings.Repeat("l", 4095-len(prefix)-len(suffix))
 	store, fake := fakeStore(t, CommandResult{}, CommandResult{})
 	requireCode(t, store.StoreKey(context.Background(), StoreOptions{Secret: "x", Label: label}), "")
-	fake.assertCalls(t, deleteCall("tun-wave", "amnezia/key"), commandCall{
+	fake.assertCalls(t, deleteCall("wave-tun", "amnezia/key"), commandCall{
 		name: "/usr/bin/security", args: []string{"-i"}, stdin: []byte(prefix + label + suffix),
 	})
 	for _, options := range []StoreOptions{
@@ -397,7 +401,7 @@ func TestDeleteKey(t *testing.T) {
 				t.Fatalf("delete returned %v, want %v", got, tc.want)
 			}
 			if !custom {
-				service, account = "tun-wave", "amnezia/key"
+				service, account = "wave-tun", "amnezia/key"
 			}
 			fake.assertCalls(t, deleteCall(service, account))
 		}
@@ -419,8 +423,8 @@ func TestCheckKeyRedactedStates(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, fallback := range []bool{false, true} {
 				results := []CommandResult{tc.result}
-				calls := []commandCall{findCall("tun-wave", "amnezia/key")}
-				service := "tun-wave"
+				calls := []commandCall{findCall("wave-tun", "amnezia/key")}
+				service := "wave-tun"
 				if fallback {
 					results = append([]CommandResult{missingResult()}, results...)
 					calls = append(calls, findCall("multi-tun", "amnezia/key"))
@@ -782,7 +786,7 @@ func TestConfiguredBinariesAndContext(t *testing.T) {
 	requireCode(t, err, "")
 	_, err = store.ReadSecretInput(ctx, ReadSecretOptions{FromClipboard: true})
 	requireCode(t, err, "")
-	call := findCall("tun-wave", "amnezia/key")
+	call := findCall("wave-tun", "amnezia/key")
 	call.name = "/fake/security"
 	fake.assertCalls(t, call, commandCall{name: "/fake/pbpaste"})
 }
@@ -879,7 +883,7 @@ func TestKeychainExit36FallbackKeyFileLifecycle(t *testing.T) {
 	}
 
 	// 4. LookupKey when Keychain later unlocks (not found in Keychain) still reads fallback file.
-	store, _ = fakeStore(t, missingResult(), missingResult())
+	store, _ = fakeStore(t, missingResult(), missingResult(), missingResult())
 	store.FallbackKeyFile = keyPath
 	got, err = store.LookupKey(context.Background(), KeychainSpec{})
 	if err != nil || got.Secret != secret || !got.UsedFallback {

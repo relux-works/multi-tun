@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"time"
 
-	"multi-tun/desktop/internal/anyconnect/openconnectcfg"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcfg"
 )
 
 const (
@@ -581,7 +581,7 @@ func RewritePACScript(upstreamScript string, rewrites []openconnectcfg.PACRewrit
 		return "", errors.New("pac: upstream script exceeds 1 MiB")
 	}
 	var out strings.Builder
-	out.WriteString("var __tun_wave_upstream_FindProxyForURL = (function() {\n")
+	out.WriteString("var __wave_tun_upstream_FindProxyForURL = (function() {\n")
 	out.WriteString(upstreamScript)
 	out.WriteString("\nreturn typeof FindProxyForURL === \"function\" ? FindProxyForURL : function(url, host) { return \"DIRECT\"; };\n})();\nfunction FindProxyForURL(url, host) {\n")
 	for _, rule := range rewrites {
@@ -596,7 +596,7 @@ func RewritePACScript(upstreamScript string, rewrites []openconnectcfg.PACRewrit
 			fmt.Fprintf(&out, "  if (dnsDomainIs(host.toLowerCase(), %s) || host.toLowerCase() === %s) return %s;\n", dotted, name, value)
 		}
 	}
-	out.WriteString("  return __tun_wave_upstream_FindProxyForURL(url, host);\n}\n")
+	out.WriteString("  return __wave_tun_upstream_FindProxyForURL(url, host);\n}\n")
 	return out.String(), nil
 }
 

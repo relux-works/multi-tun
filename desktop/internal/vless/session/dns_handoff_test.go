@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 )
 
 func TestNormalizeDNSServerList(t *testing.T) {

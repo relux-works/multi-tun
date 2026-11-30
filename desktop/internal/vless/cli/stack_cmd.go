@@ -16,11 +16,11 @@ import (
 	"syscall"
 	"time"
 
-	"multi-tun/desktop/internal/anyconnect/openconnect"
-	"multi-tun/desktop/internal/stack"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/session"
-	"multi-tun/desktop/internal/vless/singbox"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnect"
+	"github.com/relux-works/wave-tun/desktop/internal/stack"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/singbox"
 )
 
 type stackController interface {
@@ -430,7 +430,7 @@ func (a *App) runStackMember(command string, args []string) int {
 		return 2
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintf(a.stderr, "usage: tun-wave %s [flags] server[/profile]\n", command)
+		fmt.Fprintf(a.stderr, "usage: %s %s [flags] server[/profile]\n", a.programName, command)
 		return 2
 	}
 	cfg, err := loadConfig(*path)

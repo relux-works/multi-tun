@@ -250,14 +250,14 @@ func TestOpenConnectBinaryValidation(t *testing.T) {
 // A harmless local Go subprocess captures argv/stdin, then blocks until the
 // daemon signals its process group. No VPN binary, network or Keychain is used.
 func TestOpenConnectOfflineChild(t *testing.T) {
-	if os.Getenv("TUNWAVE_OFFLINE_OC_CHILD") != "1" {
+	if os.Getenv("WAVETUN_OFFLINE_OC_CHILD") != "1" {
 		return
 	}
 	data, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		os.Exit(2)
 	}
-	if err := os.WriteFile(os.Getenv("TUNWAVE_OFFLINE_OC_STDIN"), data, 0o600); err != nil {
+	if err := os.WriteFile(os.Getenv("WAVETUN_OFFLINE_OC_STDIN"), data, 0o600); err != nil {
 		os.Exit(3)
 	}
 	for _, arg := range os.Args[3:] {
@@ -268,7 +268,7 @@ func TestOpenConnectOfflineChild(t *testing.T) {
 		}
 	}
 	args, _ := json.Marshal(os.Args[3:])
-	if err := os.WriteFile(os.Getenv("TUNWAVE_OFFLINE_OC_ARGS"), args, 0o600); err != nil {
+	if err := os.WriteFile(os.Getenv("WAVETUN_OFFLINE_OC_ARGS"), args, 0o600); err != nil {
 		os.Exit(4)
 	}
 	fmt.Fprintln(os.Stdout, "offline child stdout")
@@ -292,9 +292,9 @@ func TestOpenConnectStartRPCSpawnAndSignal(t *testing.T) {
 	openConnectBinaryVPNCore = func() (string, error) { return binary, nil }
 	openConnectHomebrewUIDVPNCore = func(string) (uint32, error) { return uint32(os.Getuid()), nil }
 	stdinPath, argsPath := filepath.Join(home, "stdin"), filepath.Join(home, "argv")
-	t.Setenv("TUNWAVE_OFFLINE_OC_CHILD", "1")
-	t.Setenv("TUNWAVE_OFFLINE_OC_STDIN", stdinPath)
-	t.Setenv("TUNWAVE_OFFLINE_OC_ARGS", argsPath)
+	t.Setenv("WAVETUN_OFFLINE_OC_CHILD", "1")
+	t.Setenv("WAVETUN_OFFLINE_OC_STDIN", stdinPath)
+	t.Setenv("WAVETUN_OFFLINE_OC_ARGS", argsPath)
 	execCommandVPNCore = func(name string, args ...string) *exec.Cmd {
 		if name != binary {
 			t.Fatal("untrusted command")

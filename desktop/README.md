@@ -11,7 +11,7 @@ Desktop is the current executable workspace for this repo.
 
 ## Commands
 
-- `desktop/cmd/tun-wave`
+- `desktop/cmd/wave-tun`
 - `desktop/cmd/vpn-core`
 - `desktop/cmd/dump`
 - `desktop/cmd/cisco-dump`

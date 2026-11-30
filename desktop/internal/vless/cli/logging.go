@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"multi-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 )
 
 func runtimeLoggingPerformanceWarning(cfg config.ProjectConfig) string {

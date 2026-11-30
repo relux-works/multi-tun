@@ -15,7 +15,7 @@ import (
 	"time"
 	"unicode"
 
-	"multi-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
 )
 
 func NormalizePayload(body []byte) (string, string, error) {

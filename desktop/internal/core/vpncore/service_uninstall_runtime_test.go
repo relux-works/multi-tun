@@ -13,7 +13,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"multi-tun/desktop/internal/core/failclosed"
+	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
 )
 
 func TestUninstallServiceRemovesRootOwnedRuntimeAfterForget(t *testing.T) {

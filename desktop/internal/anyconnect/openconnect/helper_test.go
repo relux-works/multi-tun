@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"multi-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 )
 
 func TestRenderPrivilegedHelperPlist(t *testing.T) {

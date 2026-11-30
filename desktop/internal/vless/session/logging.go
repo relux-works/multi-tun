@@ -5,7 +5,7 @@ import (
 	"io"
 	"strings"
 
-	"multi-tun/desktop/internal/core/logtail"
+	"github.com/relux-works/wave-tun/desktop/internal/core/logtail"
 )
 
 func openSessionLog(path string, maxLines int) (io.WriteCloser, error) {

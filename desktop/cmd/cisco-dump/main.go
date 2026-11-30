@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"multi-tun/desktop/internal/anyconnect/ciscodumpcli"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/ciscodumpcli"
 )
 
 func main() {

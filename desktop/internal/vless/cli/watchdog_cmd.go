@@ -22,10 +22,10 @@ import (
 	"syscall"
 	"time"
 
-	"multi-tun/desktop/internal/processidentity"
-	"multi-tun/desktop/internal/stack"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/session"
+	"github.com/relux-works/wave-tun/desktop/internal/processidentity"
+	"github.com/relux-works/wave-tun/desktop/internal/stack"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
 )
 
 const (
@@ -83,7 +83,7 @@ func watchdogLogPath(cacheDir string) string {
 }
 
 // reloadingMonitorCoordinator reloads config.json on every TrackedMembers /
-// ReconnectMember call so live `tun-wave config` changes (routing rules, DNS,
+// ReconnectMember call so live `wave-tun config` changes (routing rules, DNS,
 // TUN excludes, fail-closed guards, new servers/profiles) are never overwritten
 // by a stale config snapshot captured when the watchdog first started.
 type reloadingMonitorCoordinator struct {
@@ -800,7 +800,9 @@ func readWatchdogProcessStatus(cacheDir string) (*watchdogProcessRecord, bool) {
 		// Fail closed: never claim or signal an unverified PID.
 		return &rec, false
 	}
-	if !processidentity.Matches(comm, started, rec.ProcessComm, rec.ProcessStart, "tun-wave") {
+	if !processidentity.Matches(comm, started, rec.ProcessComm, rec.ProcessStart, "wave-tun") &&
+		!processidentity.Matches(comm, started, rec.ProcessComm, rec.ProcessStart, "tun-wave") &&
+		!processidentity.Matches(comm, started, rec.ProcessComm, rec.ProcessStart, "vless-tun") {
 		return &rec, false
 	}
 	return &rec, true

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"multi-tun/desktop/internal/sshproxy/config"
+	"github.com/relux-works/wave-tun/desktop/internal/sshproxy/config"
 )
 
 func TestStatusAndStopReportNoCurrentSession(t *testing.T) {

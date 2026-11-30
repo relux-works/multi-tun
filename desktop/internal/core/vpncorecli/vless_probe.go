@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"multi-tun/desktop/internal/vless/model"
-	"multi-tun/desktop/internal/vless/subscription"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/subscription"
 )
 
 type vlessFetchOptions struct {

@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"multi-tun/desktop/internal/vless/dsl"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
 
 func TestDeclarativeDirectDNSAndTUNDefaultsAndMerging(t *testing.T) {

@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/core/vpncore"
-	"multi-tun/desktop/internal/vless/model"
-	"multi-tun/desktop/internal/vless/session"
-	"multi-tun/desktop/internal/vless/subscription"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/subscription"
 )
 
 type fcFakes struct {
@@ -150,7 +150,7 @@ func TestFailClosedReadmeEmergencyFollowup(t *testing.T) {
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		if strings.Contains(line, "sudo pfctl -a com.apple/works.relux.vpn-core.failclosed -F all") {
-			if !strings.Contains(line, "once it answers again, run `vless-tun failclosed off`") {
+			if !strings.Contains(line, "once it answers again, run `wave-tun failclosed off`") {
 				t.Fatalf("emergency paragraph lacks durable follow-up: %s", line)
 			}
 			return

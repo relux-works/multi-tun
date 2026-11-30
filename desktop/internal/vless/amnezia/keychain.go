@@ -29,7 +29,14 @@ func (s KeychainSpec) Normalize() KeychainSpec {
 		s.Account = DefaultKeychainAccount
 	}
 	if s.FallbackService == "" {
-		s.FallbackService = FallbackKeychainService
+		switch s.Service {
+		case FallbackKeychainService:
+			s.FallbackService = LegacyMultiTunKeychainService
+		case LegacyMultiTunKeychainService:
+			s.FallbackService = s.Service
+		default:
+			s.FallbackService = FallbackKeychainService
+		}
 	}
 	if s.FallbackService == "-" || s.FallbackService == s.Service {
 		// The primary service is a stable disabled sentinel, including when a
@@ -37,6 +44,19 @@ func (s KeychainSpec) Normalize() KeychainSpec {
 		s.FallbackService = s.Service
 	}
 	return s
+}
+
+func (s KeychainSpec) lookupServices() []string {
+	s = s.Normalize()
+	services := []string{s.Service}
+	if s.FallbackService != "" && s.FallbackService != s.Service {
+		services = append(services, s.FallbackService)
+		if s.Service == DefaultKeychainService && s.FallbackService == FallbackKeychainService &&
+			LegacyMultiTunKeychainService != s.Service && LegacyMultiTunKeychainService != s.FallbackService {
+			services = append(services, LegacyMultiTunKeychainService)
+		}
+	}
+	return services
 }
 
 type CommandResult struct {
@@ -312,16 +332,18 @@ func (s *KeychainStore) LookupKey(ctx context.Context, spec KeychainSpec) (Keych
 
 func (s *KeychainStore) lookupKey(ctx context.Context, spec KeychainSpec) (KeychainResult, error) {
 	spec = spec.Normalize()
+	services := spec.lookupServices()
 	result := KeychainResult{Service: spec.Service, Account: spec.Account}
-	for {
+	for i, svc := range services {
+		result.Service = svc
+		result.UsedFallback = i > 0
 		r := s.command(ctx, false, []string{"find-generic-password", "-s", result.Service, "-a", result.Account, "-w"}, nil)
 		// Cancellation always wins over stale not-found diagnostics.
 		if ctx.Err() != nil {
 			return result, accessDenied(r)
 		}
 		if itemNotFound(r) {
-			if !result.UsedFallback && spec.FallbackService != "" && spec.FallbackService != spec.Service {
-				result.Service, result.UsedFallback = spec.FallbackService, true
+			if i+1 < len(services) {
 				continue
 			}
 			if fbFile := s.fallbackKeyFileForAccount(spec.Account); fbFile != "" {
@@ -356,6 +378,7 @@ func (s *KeychainStore) lookupKey(ctx context.Context, spec KeychainSpec) (Keych
 		result.Secret = strings.TrimSpace(string(r.Stdout))
 		return result, validateSecret(result.Secret, false)
 	}
+	return result, NewRefusal(CodeKeyMissing, "Amnezia key is missing from Keychain")
 }
 
 type StoreOptions struct {

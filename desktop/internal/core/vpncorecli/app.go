@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"multi-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 )
 
 type App struct {

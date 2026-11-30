@@ -20,7 +20,7 @@ import (
 	"syscall"
 	"time"
 
-	"multi-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 )
 
 const (
@@ -591,7 +591,7 @@ func loadOpenConnectStopSession(cacheDir string) (CurrentSession, error) {
 func Stop(cacheDir string, timeout time.Duration) (CurrentSession, string, error) {
 	current, status, err := stopOpenConnect(cacheDir, timeout)
 	if err == nil {
-		_ = reconcileTunWaveOpenConnect(context.Background(), "openconnect-stop")
+		_ = reconcileWaveTunOpenConnect(context.Background(), "openconnect-stop")
 	}
 	return current, status, err
 }

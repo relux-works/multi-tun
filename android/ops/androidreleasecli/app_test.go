@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"multi-tun/internal/keychain"
+	"github.com/relux-works/wave-tun/internal/keychain"
 )
 
 func TestRunSetupWritesConfigAndSeedsKeychainPlaceholders(t *testing.T) {

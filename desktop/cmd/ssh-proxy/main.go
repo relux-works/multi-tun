@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"multi-tun/desktop/internal/sshproxy/cli"
+	"github.com/relux-works/wave-tun/desktop/internal/sshproxy/cli"
 )
 
 func main() {

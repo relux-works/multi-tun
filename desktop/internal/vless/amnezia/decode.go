@@ -17,8 +17,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"multi-tun/desktop/internal/vless/model"
-	"multi-tun/desktop/internal/vless/subscription"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/subscription"
 )
 
 const MaxDecompressedBytes = 4 << 20

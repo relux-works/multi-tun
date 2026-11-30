@@ -10,10 +10,10 @@ import (
 	"time"
 	"unicode"
 
-	"multi-tun/desktop/internal/core/failclosed"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/model"
-	"multi-tun/desktop/internal/vless/singbox"
+	"github.com/relux-works/wave-tun/desktop/internal/core/failclosed"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/singbox"
 )
 
 const scutilFixture = `DNS configuration
@@ -259,7 +259,7 @@ func TestDoctorVerdicts(t *testing.T) {
 			if r.Timestamp != "2026-11-28T12:00:00Z" || len(r.DNS.ScopedResolvers) != 2 {
 				t.Fatalf("collectors lost: %+v", r)
 			}
-			if tc.name == "healthy" && (r.Interfaces[0].Role != "tun-wave" || !r.Guard.TunnelUp) {
+			if tc.name == "healthy" && (r.Interfaces[0].Role != "wave-tun" || !r.Guard.TunnelUp) {
 				t.Fatalf("interface attribution: %+v", r)
 			}
 		})

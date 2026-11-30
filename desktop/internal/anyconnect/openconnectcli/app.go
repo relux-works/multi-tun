@@ -14,10 +14,10 @@ import (
 	"time"
 	"unicode"
 
-	"multi-tun/desktop/internal/anyconnect/keychain"
-	"multi-tun/desktop/internal/anyconnect/openconnect"
-	"multi-tun/desktop/internal/anyconnect/openconnectcfg"
-	"multi-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/keychain"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnect"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcfg"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 )
 
 type App struct {

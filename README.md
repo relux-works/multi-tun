@@ -1,13 +1,19 @@
-# multi-tun
+# WaveTun (`wave-tun`)
 
-`multi-tun` currently hosts local CLIs for:
+[![Repository](https://img.shields.io/badge/GitHub-relux--works%2Fwave--tun-181717?logo=github)](https://github.com/relux-works/wave-tun)
+[![Go](https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go&logoColor=white)](https://github.com/relux-works/wave-tun/blob/main/go.mod)
+[![Architecture](https://img.shields.io/badge/Docs-Split--Horizon%20Architecture-0B7285)](https://github.com/relux-works/wave-tun/blob/main/docs/SPLIT_HORIZON_ARCHITECTURE.md)
 
-- `vless-tun` for DenseVPN / DanceVPN over `sing-box`, with optional Xray-core sidecar support for VLESS profiles that need Xray-only fields
-- `ssh-proxy` for a local SSH dynamic SOCKS5 proxy with explicit lifecycle state
-- `openconnect-tun` for Cisco AnyConnect / ASA profile inspection and future OpenConnect runtime work
-- `dump` for manual VPN capture sessions and local dump artifacts
+**WaveTun** (`github.com/relux-works/wave-tun`, formerly `tun-wave` / `multi-tun`) is a multi-protocol VPN and split-horizon TUN orchestration stack for macOS (with Android & iOS companion workspaces). It hosts:
 
-The `vless-tun` flow replaces the `v2RayTun` client path with a controllable desktop workflow for DenseVPN / DanceVPN subscriptions. `sing-box` remains the default runtime and TUN frontend; selected profiles can opt into an Xray-core sidecar when the provider requires VLESS features that `sing-box` does not parse.
+- **`wave-tun`** (and **`wave-tun-configurator`** symlink): unified multi-protocol tunnel CLI for AmneziaWG, VLESS / Xray-core sidecars, and OpenConnect corporate overlays over `sing-box`, with loop-free split-horizon DNS, algebraic composite routing DSL, fail-closed PF kill-switches, per-tunnel auto-reconnect watchdog, and read-only `doctor`/`trace` diagnostics
+- **`vpn-core`**: thin privileged macOS helper daemon for TUN/route/DNS handoff and fail-closed PF anchors
+- **`ssh-proxy`**: local SSH dynamic SOCKS5 proxy with explicit lifecycle state
+- **`dump`**: manual VPN packet capture sessions and local dump artifacts (`cisco-dump` compatibility alias)
+
+**Zero-Downtime Compatibility:** Canonical config lives at `~/.config/wave-tun/config.json` (`$WAVE_TUN_CONFIG`) and Keychain service defaults to `wave-tun`. When absent, `wave-tun` automatically falls back to `~/.config/tun-wave/config.json` (`$TUN_WAVE_CONFIG`) and `~/.config/vless-tun/config.json` (`$VLESS_TUN_CONFIG`), checks Keychain services `wave-tun -> tun-wave -> multi-tun`, and ships compatibility symlinks `~/.local/bin/{tun-wave,tun-wave-configurator,vless-tun} -> wave-tun`.
+
+The `wave-tun` (legacy `vless-tun`) flow replaces the `v2RayTun` client path with a controllable desktop workflow for Amnezia, VLESS, and OpenConnect stacks. `sing-box` remains the default runtime and TUN frontend; selected profiles can opt into an Xray-core or AmneziaWG loopback sidecar when required.
 
 Current scope:
 
@@ -76,32 +82,31 @@ The live egress loop is verified on a real Xiaomi device with a separate observe
 ./scripts/deinit.sh --dry-run
 ./scripts/mac-deploy/deploy-multi-tun.sh --config-bundle /path/to/config
 
-# edit ~/.config/vless-tun/config.json and set servers.<name>.source.url
+# edit ~/.config/wave-tun/config.json (or legacy ~/.config/tun-wave/config.json)
 # edit ~/.config/ssh-proxy/config.json or run ssh-proxy setup --host <ssh-alias> --force
 
-vless-tun refresh dance
-vless-tun list dance
-vless-tun setup --source-url "vless://..."
-vless-tun set-current fortinetz de
-vless-tun start dance
-vless-tun start fortinetz nl
-vless-tun reconnect dance
-vless-tun status dance
-vless-tun diagnose
-vless-tun stop
-vless-tun render dance
+wave-tun config guide --with-status
+wave-tun-configurator validate --strict
+wave-tun doctor
+wave-tun trace example.com
+wave-tun refresh dance
+wave-tun list dance
+wave-tun setup --source-url "vless://..."
+wave-tun set-current fortinetz de
+wave-tun start
+wave-tun up amnezia/us
+wave-tun down amnezia/us
+wave-tun reconnect dance
+wave-tun status
+wave-tun watchdog status
+wave-tun diagnose
+wave-tun stop
+wave-tun render dance
 ssh-proxy setup --host dedicated.example --server dedicated --force
 ssh-proxy start
 ssh-proxy status
 ssh-proxy stop
 vpn-core inspect-vless-url --insecure "https://example.com/subscription"
-openconnect-tun status
-openconnect-tun setup --vpn-name "Corp VPN"
-openconnect-tun profiles
-openconnect-tun inspect-profiles
-openconnect-tun set-current work work-outside
-openconnect-tun start region-a region-a-outside --mode full --dry-run
-openconnect-tun start work work-outside --mode split-include --dry-run
 dump status
 ```
 
@@ -142,8 +147,8 @@ Generated artifacts:
 | `scripts/tests/setup-openconnect-linkage-test.sh` | Fake-PATH regression coverage for Homebrew OpenConnect linkage, full skill installation, and cross-build isolation | `bash scripts/tests/setup-openconnect-linkage-test.sh` | Ephemeral fixtures under `${TMPDIR:-/tmp}` |
 | `scripts/tests/vpn-config-skill-test.sh` | Validate generic config assets and the non-disclosing Google Authenticator QR-to-Keychain pipeline | `bash scripts/tests/vpn-config-skill-test.sh` | Ephemeral synthetic fixtures under `${TMPDIR:-/tmp}` |
 | `PlantUML` / Graphviz | Validate and render architecture diagrams as code | `plantuml --check-syntax diagrams/plantuml/sequence/*.puml`, `plantuml --format svg --output-dir "$PWD/diagrams/artefacts/plantuml" diagrams/plantuml/sequence/*.puml` | `diagrams/artefacts/plantuml/` |
-| `scripts/mac-deploy/deploy-multi-tun.sh` | Fresh install or git-based update of the macOS toolchain on another Mac, with optional local-only config bundle installation | `scripts/mac-deploy/deploy-multi-tun.sh --config-bundle /path/to/config` | target checkout under `~/src/multi-tun` by default; copied configs under `~/.config/`; backups beside replaced config files |
-| `vless-tun` | VLESS subscription refresh, profile rendering, and local TUN sessions | `vless-tun refresh dance`, `vless-tun render fortinetz nl` | `~/.config/vless-tun/`, `~/.cache/vless-tun/`, rendered runtime JSON |
+| `scripts/mac-deploy/deploy-multi-tun.sh` | Fresh install or git-based update of the WaveTun macOS toolchain on another Mac, with optional local-only config bundle installation | `scripts/mac-deploy/deploy-multi-tun.sh --config-bundle /path/to/config` | target checkout under `~/src/wave-tun` by default; copied configs under `~/.config/`; backups beside replaced config files |
+| `wave-tun` / `wave-tun-configurator` | Unified multi-protocol tunnel CLI & SSOT configurator (with `tun-wave`, `tun-wave-configurator`, and `vless-tun` compatibility symlinks) | `wave-tun start`, `wave-tun doctor`, `wave-tun-configurator validate --strict` | `~/.config/wave-tun/` (fallback `~/.config/tun-wave/`, `~/.config/vless-tun/`), `~/.cache/wave-tun/`, rendered runtime JSON |
 | `ssh-proxy` | Local SSH dynamic SOCKS5 proxy lifecycle management | `ssh-proxy setup --host ssh-alias --force`, `ssh-proxy start`, `ssh-proxy status`, `ssh-proxy stop` | `~/.config/ssh-proxy/`, `~/.cache/ssh-proxy/`, per-session SSH logs |
 | `openconnect-tun` | Cisco/OpenConnect profile inspection and runtime experiments | `openconnect-tun status`, `openconnect-tun inspect-profiles` | `~/.config/openconnect-tun/`, `~/.cache/openconnect-tun/` |
 | `vpn-core` | Privileged typed-action backend for tunnel startup, DNS changes, resolver cleanup, and packet capture; also includes read-only user-space interface auditing and a VLESS subscription metadata probe | `DIGEST="$(vpn-core install-digest)" && vpn-core install --expect-sha256 "$DIGEST"`, `vpn-core status`, `vpn-core interfaces --json`, `vpn-core inspect-vless-url --insecure <url>` | Root-owned helper and pinned tools under `/Library/PrivilegedHelperTools/works.relux.vpn-core/`, root-only runtime inputs under `/private/var/run/works.relux.vpn-core/`, redacted request-health state, client-owned logs, and interface audit output on stdout |
@@ -159,17 +164,20 @@ Generated artifacts:
 ## Commands
 
 ```bash
-vless-tun setup
-vless-tun init
-vless-tun refresh dance
-vless-tun list dance
-vless-tun set-current fortinetz de
-vless-tun start dance
-vless-tun start fortinetz nl
-vless-tun reconnect dance
-vless-tun status dance
-vless-tun stop
-vless-tun render dance
+wave-tun setup
+wave-tun init
+wave-tun config guide --with-status
+wave-tun refresh dance
+wave-tun list dance
+wave-tun set-current fortinetz de
+wave-tun start dance
+wave-tun start fortinetz nl
+wave-tun reconnect dance
+wave-tun status dance
+wave-tun doctor
+wave-tun trace example.com
+wave-tun stop
+wave-tun render dance
 
 ssh-proxy setup --host dedicated.example --server dedicated --force
 ssh-proxy start
@@ -443,63 +451,69 @@ Field reference:
   - a service that had no auto-proxy URL before is only switched off on restore, so its turned-off URL field keeps the PAC URL
   - without `pac` the system proxy settings stay untouched
 
-### `vless-tun setup`
+### `wave-tun setup`
 
-Creates `~/.config/vless-tun/config.json` by default using the preferred schema.
+Creates `~/.config/wave-tun/config.json` by default using the preferred schema (preserving existing `~/.config/tun-wave/config.json` or `~/.config/vless-tun/config.json` when present).
 
 Use `--source-url` for either an HTTP subscription endpoint or a literal `vless://...` URI. `setup` prints the resulting config path so the caller can review it immediately.
 
-With no config argument, `vless-tun` uses `~/.config/vless-tun/config.json`.
+With no config argument, `wave-tun` uses `~/.config/wave-tun/config.json` (with zero-downtime fallback to `~/.config/tun-wave/config.json` and `~/.config/vless-tun/config.json`).
 
 Lifecycle commands use positional arguments for selection overrides against that config:
 
 ```bash
-vless-tun start [server [profile]]
-vless-tun render [server [profile]]
-vless-tun status [server [profile]]
-vless-tun reconnect [server [profile]]
-vless-tun set-current [server [profile]]
-vless-tun list [server]
-vless-tun refresh [server]
-vless-tun stop
-vless-tun diagnose
-vless-tun diagnose config [server [profile]]
+wave-tun start [server [profile]]
+wave-tun up <server[/profile]>
+wave-tun down <server[/profile]>
+wave-tun render [server [profile]]
+wave-tun status [server [profile]]
+wave-tun reconnect [server [profile]]
+wave-tun set-current [server [profile]]
+wave-tun list [server]
+wave-tun refresh [server]
+wave-tun stop
+wave-tun doctor [--json]
+wave-tun trace <host> [--json]
+wave-tun watchdog status|start|stop|run
+wave-tun config guide --with-status
+wave-tun diagnose
+wave-tun diagnose config [server [profile]]
 ```
 
 `stop` and `diagnose` do not require a provider/profile; they scan all configured session cache directories for recorded tunnel state. `reconnect` is the one-command, synchronous stop-to-start path: it first refreshes and renders the selected provider/profile, then uses the same stop-all scan, waits for it to finish, and starts the replacement. If the refresh drops the selected profile or rendering fails, `reconnect` exits non-zero and leaves the running session untouched. Switching `current.server` therefore does not leave the old tunnel blocking the new one. Use `diagnose config` when you want to validate provider/profile selection.
 
 Use `--config` when you intentionally want a non-default config file. `setup` and `init` still accept one positional config path for bootstrapping.
 
-### `vless-tun set-current`
+### `wave-tun set-current`
 
-Updates `current.server` and `current.profile` in `~/.config/vless-tun/config.json`, so later no-argument commands use that selection:
+Updates `current.server` and `current.profile` in the active WaveTun config (`~/.config/wave-tun/config.json`, or fallback `~/.config/tun-wave/config.json`), so later no-argument commands use that selection:
 
 ```bash
-vless-tun set-current dance
-vless-tun set-current freedom
-vless-tun set-current fortinetz de
-vless-tun set-current phantombot/us
+wave-tun set-current dance
+wave-tun set-current freedom
+wave-tun set-current fortinetz de
+wave-tun set-current phantombot/us
 ```
 
 `server/alias` and `server alias` are equivalent; only the local configured names are persisted. If the selected server has a `default` profile or exactly one profile, the profile argument may be omitted. If the server has multiple profiles and no `default`, pass the profile explicitly.
 
-### `vless-tun init`
+### `wave-tun init`
 
-Creates `~/.config/vless-tun/config.json` by default.
+Creates `~/.config/wave-tun/config.json` by default.
 
 `init` remains as the compatibility entrypoint. `--subscription-url` remains the compatibility flag name, but the preferred config shape now writes it into `source.url`.
 
-### `vless-tun refresh`
+### `wave-tun refresh`
 
 Refreshes the configured VLESS source, parses all available `vless://` profiles, and writes a local cache snapshot.
 
 `source.mode=proxy` means `source.url` is fetched over HTTP and expected to resolve to one or more `vless://` entries. `source.mode=direct` means `source.url` already contains a literal `vless://...` URI and no extra fetch indirection is used.
 
-### `vless-tun list`
+### `wave-tun list`
 
 Shows the cached profiles in a compact form. Use `--refresh` if you want it to pull the subscription first.
 
-### `vless-tun start`
+### `wave-tun start`
 
 Refreshes the selected provider subscription cache before rendering, including explicit profile aliases such as `fortinetz nl`, so provider-side endpoint, SNI, fingerprint, and profile changes are picked up at start time. If the fetch fails transiently (network error, HTTP 5xx or 429), `start` and `reconnect` continue from the last cached snapshot and print a warning; a refused (4xx) or unparsable subscription stays a hard error. `--refresh=false` forces the cached snapshot without trying the network (it still fetches once when no cache exists).
 
@@ -527,30 +541,30 @@ If the configured profile alias no longer matches any profile in the refreshed s
 Short provider starts work through positional selection overrides:
 
 ```bash
-vless-tun start dance
-vless-tun start fortinetz nl
-vless-tun start fortinetz de
-vless-tun start freedom
+wave-tun start dance
+wave-tun start fortinetz nl
+wave-tun start fortinetz de
+wave-tun start freedom
 ```
 
-When `vless-tun` is running in `network.mode=tun` above an active `openconnect-tun` split-include session, `start` now waits for overlay DNS convergence before returning. In that overlay mode, a live `sing-box` PID alone is not treated as ready; the CLI also waits for the system public resolver path to settle so follow-up terminal clients do not race the DNS handoff. The public resolver handoff is applied through a scoped `scutil` resolver without copying corporate split domains into search suffixes; the active network service DNS is only a fallback if scoped handoff fails.
+When `wave-tun` is running in `network.mode=tun` above an active OpenConnect split-include session, `start` now waits for overlay DNS convergence before returning. In that overlay mode, a live `sing-box` PID alone is not treated as ready; the CLI also waits for the system public resolver path to settle so follow-up terminal clients do not race the DNS handoff. The public resolver handoff is applied through a scoped `scutil` resolver without copying corporate split domains into search suffixes; the active network service DNS is only a fallback if scoped handoff fails.
 
 Each start creates a new timestamped session log and metadata pair under:
 
-- `~/.cache/vless-tun/sessions/sing-box-session-<UTC timestamp>.log`
-- `~/.cache/vless-tun/sessions/session-<UTC timestamp>.json`
+- `~/.cache/wave-tun/sessions/sing-box-session-<UTC timestamp>.log`
+- `~/.cache/wave-tun/sessions/session-<UTC timestamp>.json`
 
 With the default `logging.max_lines=1000`, helper-backed sessions retain only the last 1000 lines in the current `sing-box` log. This keeps accidental `logging.level=info` runs from creating multi-million-line files, but verbose engine logging can still cost CPU; use `logging.level=warn` for normal TUN runtime.
 
-When `engine.type=xray`, `vless-tun` starts Xray as a local SOCKS sidecar first, then starts the `sing-box` TUN frontend. The sidecar gets its own log:
+When `engine.type=xray`, `wave-tun` starts Xray as a local SOCKS sidecar first, then starts the `sing-box` TUN frontend. The sidecar gets its own log:
 
-- `~/.cache/vless-tun/sessions/xray-session-<UTC timestamp>.log`
+- `~/.cache/wave-tun/sessions/xray-session-<UTC timestamp>.log`
 
 Before starting a sidecar, `start` scans for stale sidecar processes that match the configured sidecar executable/name and the same generated sidecar config path. Matching stale processes receive `SIGTERM`, with `SIGKILL` escalation if they do not exit. This cleanup is intentionally scoped to the generated config path; it does not broadly kill every `xray` process on the host.
 
 The currently active session pointer is stored at:
 
-- `~/.cache/vless-tun/runtime/current-session.json`
+- `~/.cache/wave-tun/runtime/current-session.json`
 
 `start` is the command that should actually bring the tunnel up. `status` does not connect anything by itself.
 
@@ -562,9 +576,9 @@ In `network.mode=tun`, `start` resolves the launch backend automatically. If the
 - `helper`: spawn and stop root `sing-box` through the shared `vpn-core` daemon
 - `launchd`: compatibility alias for `helper`; the long-lived LaunchDaemon now belongs to `vpn-core`, not to each `sing-box` session
 
-### `vless-tun reconnect`
+### `wave-tun reconnect`
 
-Reloads the local config, refreshes the subscription cache by default, rerenders the selected profile, and only then synchronously stops any currently recorded session across all configured VLESS server cache directories and starts a fresh `vless-tun` session with the selected engine. A profile-selection or render failure aborts before anything is stopped. A transient subscription fetch failure falls back to the cached snapshot with a warning; a refused or unparsable subscription, or a transient failure without a cache, is a hard failure, again before anything is stopped. Missing engine executables are also caught before the stop. Failures inside session startup after the stop (launch backend, nested-route guard, sidecar ports) can still leave no tunnel; rerun `reconnect` or `start`. It is the canonical single-command stop-to-start workflow; do not script separate `stop` and `start` calls for normal reconfiguration.
+Reloads the local config, refreshes the subscription cache by default, rerenders the selected profile, and only then synchronously stops any currently recorded session across all configured VLESS server cache directories and starts a fresh `wave-tun` session with the selected engine. A profile-selection or render failure aborts before anything is stopped. A transient subscription fetch failure falls back to the cached snapshot with a warning; a refused or unparsable subscription, or a transient failure without a cache, is a hard failure, again before anything is stopped. Missing engine executables are also caught before the stop. Failures inside session startup after the stop (launch backend, nested-route guard, sidecar ports) can still leave no tunnel; rerun `reconnect` or `start`. It is the canonical single-command stop-to-start workflow; do not script separate `stop` and `start` calls for normal reconfiguration.
 
 This is the command to use after changing:
 
@@ -578,13 +592,13 @@ This is the command to use after changing:
 - `servers.<name>.artifacts.singbox_config_path`
 - `servers.<name>.artifacts.xray_config_path`
 - `engine`
-- any other render-time setting in `~/.config/vless-tun/config.json`
+- any other render-time setting in `~/.config/wave-tun/config.json` (or fallback `~/.config/tun-wave/config.json`)
 
-### `vless-tun status`
+### `wave-tun status`
 
 Shows the current local view of the tunnel state:
 
-- whether a recorded `vless-tun` session is active, stale, or absent
+- whether a recorded `wave-tun` session is active, stale, or absent
 - the selected engine and any recorded sidecar processes
 - the current session ID, PID, launch mode, start timestamp, and log file path
 - whether the configured TUN interface exists
@@ -597,7 +611,7 @@ This is a heuristic runtime status, not a control plane.
 
 By default, `status` reads only persisted session metadata and the cached subscription snapshot; it does not fetch or probe. Use `--refresh` to fetch explicitly. Candidate probing then runs only when no configured VLESS session is active.
 
-### `vless-tun failclosed`
+### `wave-tun failclosed`
 
 Keeps listed services from leaving by the direct route while the personal tunnel is down or
 restarting. The shared `vpn-core` helper enforces it with its own pf anchor,
@@ -605,20 +619,20 @@ restarting. The shared `vpn-core` helper enforces it with its own pf anchor,
 interfaces (`en*`, `bridge*`) and never matches a `utun` interface, so neither the personal tunnel
 nor the work VPN is matched. `/etc/pf.conf` and other anchors are never edited. The helper re-applies
 the last accepted policy when it starts, so once a policy has been applied the block holds from boot,
-before the tunnel. Install step: run `vless-tun failclosed apply` once after installing the helper;
-`vless-tun start` and `reconnect` also apply the policy before the tunnel starts and refresh it after.
+before the tunnel. Install step: run `wave-tun failclosed apply` once after installing the helper;
+`wave-tun start` and `reconnect` also apply the policy before the tunnel starts and refresh it after.
 
 ```bash
-vless-tun failclosed status   # config list, tunnel state, helper state, blocking yes/no
-vless-tun failclosed apply    # resolve the services, send interfaces and addresses to the helper
-vless-tun failclosed off      # rollback in one command: clear the anchor, release the pf token
+wave-tun failclosed status   # config list, tunnel state, helper state, blocking yes/no
+wave-tun failclosed apply    # resolve the services, send interfaces and addresses to the helper
+wave-tun failclosed off      # rollback in one command: clear the anchor, release the pf token
 ```
 
-- After `vless-tun start` or `reconnect` through the helper, the address table is refreshed with the
+- After `wave-tun start` or `reconnect` through the helper, the address table is refreshed with the
   tunnel up. A refresh failure is only a warning; the session is never affected.
 - `off` never stops, restarts or reconfigures sing-box, its routes or DNS, and stays off after reboot.
   To keep it off when the policy is applied again, set `"fail_closed": {"enabled": false}`.
-- If the helper does not answer: `sudo pfctl -a com.apple/works.relux.vpn-core.failclosed -F all`. That clears the rules only until the helper next starts; once it answers again, run `vless-tun failclosed off` so the policy stays off.
+- If the helper does not answer: `sudo pfctl -a com.apple/works.relux.vpn-core.failclosed -F all`. That clears the rules only until the helper next starts; once it answers again, run `wave-tun failclosed off` so the policy stays off.
 - The helper checks every 5 s that pf is enabled and that its anchor holds exactly its rule per interface and exactly the expected table. If another
   party reloads `/etc/pf.conf`, reloads the `com.apple` anchor or disables pf (the work VPN's vpn-slice
   can do this), it re-applies, re-enabling pf only through its own token, and `status` shows
@@ -648,23 +662,23 @@ Config (`fail_closed`, optional):
   Private, local, carrier-grade NAT and over-broad ranges are refused.
 - `tunnel_interface` defaults to `network.tun.interface_name`.
 
-### `vless-tun diagnose`
+### `wave-tun diagnose`
 
-`vless-tun diagnose` is a tunnel/runtime diagnostic. It scans configured session cache directories and reports recorded session state plus launch backend readiness. When the effective launch backend resolves to `helper` or `launchd`, it checks the shared `vpn-core` daemon and reports the current socket, daemon PID, redacted active/queued request metadata, and the last-completed request summary.
+`wave-tun diagnose` is a tunnel/runtime diagnostic. It scans configured session cache directories and reports recorded session state plus launch backend readiness. When the effective launch backend resolves to `helper` or `launchd`, it checks the shared `vpn-core` daemon and reports the current socket, daemon PID, redacted active/queued request metadata, and the last-completed request summary.
 
-`vless-tun diagnose config [server [profile]]` is a config diagnostic. It validates selection, resolved cache/render paths, source mode, bypasses, and launch settings without starting or stopping a tunnel.
+`wave-tun diagnose config [server [profile]]` is a config diagnostic. It validates selection, resolved cache/render paths, source mode, bypasses, and launch settings without starting or stopping a tunnel.
 
-### `vless-tun stop`
+### `wave-tun stop`
 
-Stops the currently recorded `vless-tun` session using `SIGTERM` by default. For `engine.type=xray`, this also stops the Xray sidecar. Use `--force` if you want it to escalate to `SIGKILL` after the timeout.
+Stops the currently recorded `wave-tun` session using `SIGTERM` by default. For `engine.type=xray`, this also stops the Xray sidecar. Use `--force` if you want it to escalate to `SIGKILL` after the timeout.
 
-### `vless-tun render`
+### `wave-tun render`
 
 Resolves the selected profile from the cached subscription by default and writes runtime JSON config with the following content. Use `--refresh` to fetch explicitly before rendering.
 
 - a TUN inbound
 - proxy detour for the rest of the traffic
-- direct DNS (`dns-direct`) configured declaratively via `dns.direct_resolver` (or `tun-wave config dns direct set`), defaulting to plain UDP `77.88.8.8:53` dialed through the direct outbound with `77.88.8.8/32` (or an explicit covering `route_exclude_cidr`) excluded from the TUN routes. `"type": "local"` is strictly refused: macOS DNS handoff points the system resolver back into the TUN, so system-resolver lookups re-entered `hijack-dns` and looped. The direct outbound resolves hostnames through `dns-direct`, also while an overlay (corporate) resolver is active. See [`docs/SPLIT_HORIZON_ARCHITECTURE.md`](docs/SPLIT_HORIZON_ARCHITECTURE.md) for the full split-horizon DNS, TUN precedence, anti-bot DSL, and configurator architecture
+- direct DNS (`dns-direct`) configured declaratively via `dns.direct_resolver` (or `wave-tun config dns direct set`), defaulting to plain UDP `77.88.8.8:53` dialed through the direct outbound with `77.88.8.8/32` (or an explicit covering `route_exclude_cidr`) excluded from the TUN routes. `"type": "local"` is strictly refused: macOS DNS handoff points the system resolver back into the TUN, so system-resolver lookups re-entered `hijack-dns` and looped. The direct outbound resolves hostnames through `dns-direct`, also while an overlay (corporate) resolver is active. See [`docs/SPLIT_HORIZON_ARCHITECTURE.md`](docs/SPLIT_HORIZON_ARCHITECTURE.md) for the full split-horizon DNS, TUN precedence, anti-bot DSL, and configurator architecture
 - direct outbound for configured suffix bypasses
 - automatic direct routing and TUN route exclusion for IP-literal upstream VLESS endpoints, so the proxy server itself is not captured by broad full-TUN routes
 - default route sniffing, unless disabled through `singbox.sniff`
@@ -710,9 +724,10 @@ vpn-core inspect-vless-url --host subrouter.fyi --tls-server-name subrouter.fyi 
 
 ## Local Config
 
-Default live config path:
+Default live config path (resolution order):
 
-- `~/.config/vless-tun/config.json`
+- `~/.config/wave-tun/config.json` (override with `$WAVE_TUN_CONFIG` or `--config`)
+- Zero-downtime fallback: `~/.config/tun-wave/config.json` (`$TUN_WAVE_CONFIG`) -> `~/.config/vless-tun/config.json` (`$VLESS_TUN_CONFIG`)
 
 Repo-local example:
 
@@ -973,8 +988,8 @@ Then run:
 ```bash
 DIGEST="$(vpn-core install-digest)"
 vpn-core install --expect-sha256 "$DIGEST"
-vless-tun reconnect --refresh
-vless-tun status
+wave-tun reconnect --refresh
+wave-tun status
 ```
 
 ## Development
@@ -1011,9 +1026,9 @@ background; output arriving after a timeout is discarded.
 
 ```bash
 go fmt ./...
-go test ./...
-go build -o vless-tun ./desktop/cmd/vless-tun
-go build -o openconnect-tun ./desktop/cmd/openconnect-tun
+go test -race -count=1 ./...
+go build -o wave-tun ./desktop/cmd/wave-tun
+go build -o vpn-core ./desktop/cmd/vpn-core
 go build -o dump ./desktop/cmd/dump
 go build -o cisco-dump ./desktop/cmd/cisco-dump
 ```

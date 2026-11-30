@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/dsl"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
 
 type tunnelAutoReconnectEntry struct {

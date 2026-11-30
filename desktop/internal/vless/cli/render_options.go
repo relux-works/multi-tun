@@ -1,9 +1,9 @@
 package cli
 
 import (
-	"multi-tun/desktop/internal/anyconnect/openconnect"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/singbox"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnect"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/singbox"
 )
 
 // resolveRenderOptionsCLI reads the work VPN's active overlay DNS from the host;

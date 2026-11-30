@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"multi-tun/desktop/internal/vless/dsl"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
 )
 
 const (

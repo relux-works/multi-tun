@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
 )
 
 func stableAliasProfiles() []model.Profile {

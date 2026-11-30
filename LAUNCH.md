@@ -1,6 +1,7 @@
-# `TunWave` (`tun-wave`) — Archon & Sanctuary Launch Specification
+# `WaveTun` (`wave-tun`) — Archon & Sanctuary Launch Specification
 
-- **Axiloom Project:** `TunWave` (`tun-wave`, `proj_cekgqm644n6agzx4q63hyyd5tu`)
+- **Repository:** `https://github.com/relux-works/wave-tun` (`git@github.com:relux-works/wave-tun.git`)
+- **Axiloom Project:** `WaveTun` (`wave-tun`, `proj_cekgqm644n6agzx4q63hyyd5tu`)
 - **Required Archon Profile:** `tech-lead` (from `https://github.com/relux-works/agentic-profiles`)
 - **Supervisor:** `archon-sanctuary` (`/Users/alexis/.local/bin/archon-sanctuary`)
 - **Environment Manager:** `archon` (`/Users/alexis/.local/bin/archon`)
@@ -24,7 +25,7 @@ Resolved managed homes:
 
 ### Step B — Start Session Under `archon-sanctuary` with `GoalChain` & `WakeHook`
 ```bash
-EXEC_ID="tun-wave-lead"
+EXEC_ID="wave-tun-lead"
 SHOME="/Users/alexis/.curator/session-host"
 mkdir -m 0700 -p "$SHOME/sessions/$EXEC_ID"
 
@@ -32,7 +33,7 @@ cat > "$SHOME/sessions/$EXEC_ID/plan.json" << 'PLAN'
 {
   "binary": "/opt/homebrew/bin/codex",
   "args": ["exec", "--dangerously-bypass-approvals-and-sandbox", "<YOUR_TASK_PROMPT>"],
-  "cwd": "/Users/alexis/src/multi-tun",
+  "cwd": "/Users/alexis/src/wave-tun",
   "env": [
     "CODEX_HOME=/Users/alexis/.curator/environments/tech-lead/codex_cli",
     "ARCHON_PROFILE=tech-lead",
@@ -44,7 +45,7 @@ PLAN
 /Users/alexis/.local/bin/archon-sanctuary start \
   --home "$SHOME" --execution "$EXEC_ID" --adapter json-fixture --input-state idle \
   --vendor openai --model gpt-5-codex --reasoning high \
-  --workspace "/Users/alexis/src/multi-tun" --plan "$SHOME/sessions/$EXEC_ID/plan.json" &
+  --workspace "/Users/alexis/src/wave-tun" --plan "$SHOME/sessions/$EXEC_ID/plan.json" &
 
 # Attach WakeHook (wakes supervisor only when session + all spawned subagents are quiescent)
 /Users/alexis/.local/bin/archon-sanctuary hooks add \

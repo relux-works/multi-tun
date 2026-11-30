@@ -5,7 +5,7 @@ import (
 	"errors"
 	"net/netip"
 
-	"multi-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 )
 
 // errHostFailClosedCall marks a test that reached a fail-closed host call without installing its

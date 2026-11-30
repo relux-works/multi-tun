@@ -15,12 +15,12 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/diag"
-	"multi-tun/desktop/internal/processidentity"
-	"multi-tun/desktop/internal/stack"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/dsl"
-	"multi-tun/desktop/internal/vless/session"
+	"github.com/relux-works/wave-tun/desktop/internal/diag"
+	"github.com/relux-works/wave-tun/desktop/internal/processidentity"
+	"github.com/relux-works/wave-tun/desktop/internal/stack"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/dsl"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
 )
 
 func TestConfiguratorTunnelAutoReconnectCLIAndLosslessPatching(t *testing.T) {
@@ -62,7 +62,7 @@ func TestConfiguratorTunnelAutoReconnectCLIAndLosslessPatching(t *testing.T) {
 	}
 
 	// 1. List defaults (all auto_reconnect=false)
-	code, out, errOut := run("tun-wave", "config", "tunnel", "list", "--config", cfgPath, "--json")
+	code, out, errOut := run("wave-tun", "config", "tunnel", "list", "--config", cfgPath, "--json")
 	if code != 0 {
 		t.Fatalf("tunnel list code=%d stderr=%s", code, errOut)
 	}
@@ -79,7 +79,7 @@ func TestConfiguratorTunnelAutoReconnectCLIAndLosslessPatching(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, out, errOut = run("tun-wave", "config", "tunnel", "auto-reconnect", "set", "bogus/tunnel", "true", "--config", cfgPath, "--json")
+	code, out, errOut = run("wave-tun", "config", "tunnel", "auto-reconnect", "set", "bogus/tunnel", "true", "--config", cfgPath, "--json")
 	if code == 0 || (!strings.Contains(out, string(dsl.RefusalUnknownTunnel)) && !strings.Contains(errOut, string(dsl.RefusalUnknownTunnel))) {
 		t.Fatalf("expected refusal_unknown_tunnel: code=%d stdout=%s stderr=%s", code, out, errOut)
 	}
@@ -92,17 +92,17 @@ func TestConfiguratorTunnelAutoReconnectCLIAndLosslessPatching(t *testing.T) {
 	}
 
 	// 3. Enable auto_reconnect on BOTH tunnels (without --no-apply: must NOT trigger disruptive data-plane reconcile!)
-	code, out, errOut = run("tun-wave", "config", "tunnel", "auto-reconnect", "set", "corp/outside", "true", "--config", cfgPath, "--json")
+	code, out, errOut = run("wave-tun", "config", "tunnel", "auto-reconnect", "set", "corp/outside", "true", "--config", cfgPath, "--json")
 	if code != 0 {
 		t.Fatalf("set corp/outside true code=%d stdout=%s stderr=%s", code, out, errOut)
 	}
-	code, out, errOut = run("tun-wave-configurator", "tunnel", "set", "amnezia/us", "--auto-reconnect", "true", "--config", cfgPath, "--json")
+	code, out, errOut = run("wave-tun-configurator", "tunnel", "set", "amnezia/us", "--auto-reconnect", "true", "--config", cfgPath, "--json")
 	if code != 0 {
 		t.Fatalf("set amnezia/us true code=%d stdout=%s stderr=%s", code, out, errOut)
 	}
 
 	// 4. Query via tunnel.get and tunnels.list + JSON mutate op disabling one tunnel and re-enabling via batch
-	code, out, errOut = run("tun-wave", "config", "query", "tunnel.get", "--tunnel", "corp/outside", "--config", cfgPath)
+	code, out, errOut = run("wave-tun", "config", "query", "tunnel.get", "--tunnel", "corp/outside", "--config", cfgPath)
 	if code != 0 || !strings.Contains(out, `"auto_reconnect": true`) {
 		t.Fatalf("query tunnel.get unexpected output: code=%d stdout=%s stderr=%s", code, out, errOut)
 	}
@@ -111,7 +111,7 @@ func TestConfiguratorTunnelAutoReconnectCLIAndLosslessPatching(t *testing.T) {
 		{"op":"tunnels.auto_reconnect.set","tunnel":"amnezia/us","auto_reconnect":false},
 		{"op":"tunnels.auto_reconnect.set","tunnel":"amnezia/us","auto_reconnect":true}
 	]`
-	code, out, errOut = run("tun-wave-configurator", "batch", batchPayload, "--config", cfgPath, "--no-apply", "--json")
+	code, out, errOut = run("wave-tun-configurator", "batch", batchPayload, "--config", cfgPath, "--no-apply", "--json")
 	if code != 0 {
 		t.Fatalf("batch auto_reconnect code=%d stdout=%s stderr=%s", code, out, errOut)
 	}
@@ -147,7 +147,7 @@ func TestConfiguratorTunnelAutoReconnectCLIAndLosslessPatching(t *testing.T) {
 	}
 
 	// config.get MUST still redact secrets while exposing auto_reconnect
-	code, out, errOut = run("tun-wave-configurator", "query", "config.get", "--config", cfgPath)
+	code, out, errOut = run("wave-tun-configurator", "query", "config.get", "--config", cfgPath)
 	if code != 0 || strings.Contains(out, "TOP_SECRET") || !strings.Contains(out, "profile_auto_reconnect") {
 		t.Fatalf("config.get redaction/projection issue: code=%d stdout=%s stderr=%s", code, out, errOut)
 	}
@@ -178,7 +178,7 @@ func TestWatchdogCLISubcommandsAndSidecarHealthChecks(t *testing.T) {
 
 	run := func(args ...string) (int, string, string) {
 		var stdout, stderr bytes.Buffer
-		app := NewWithName(&stdout, &stderr, "tun-wave")
+		app := NewWithName(&stdout, &stderr, "wave-tun")
 		code := app.Run(args)
 		return code, stdout.String(), stderr.String()
 	}

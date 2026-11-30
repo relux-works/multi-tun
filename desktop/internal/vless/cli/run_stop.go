@@ -14,16 +14,16 @@ import (
 	"strings"
 	"time"
 
-	"multi-tun/desktop/internal/core/vpncore"
-	"multi-tun/desktop/internal/stack"
-	"multi-tun/desktop/internal/vless/amnezia"
-	"multi-tun/desktop/internal/vless/awg"
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/model"
-	"multi-tun/desktop/internal/vless/session"
-	"multi-tun/desktop/internal/vless/singbox"
-	"multi-tun/desktop/internal/vless/subscription"
-	"multi-tun/desktop/internal/vless/xray"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/stack"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/amnezia"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/awg"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/singbox"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/subscription"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/xray"
 )
 
 type startOptions struct {

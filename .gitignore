@@ -2,6 +2,7 @@
 /vpn-config
 /vless-tun
 /tun-wave
+/wave-tun
 /ssh-proxy
 /openconnect-tun
 /android-release

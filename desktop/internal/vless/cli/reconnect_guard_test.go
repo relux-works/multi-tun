@@ -3,8 +3,8 @@ package cli
 import (
 	"errors"
 
-	"multi-tun/desktop/internal/vless/config"
-	"multi-tun/desktop/internal/vless/singbox"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/singbox"
 )
 
 // errLiveLaunchModeProbe marks a test that reached the real launch-mode resolver, whose auto mode

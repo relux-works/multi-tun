@@ -28,7 +28,7 @@ import (
 
 	"golang.org/x/term"
 
-	"multi-tun/desktop/internal/anyconnect/openconnectcfg"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcfg"
 )
 
 const (
@@ -401,7 +401,7 @@ func Connect(options ConnectOptions) (ConnectResult, error) {
 		return ConnectResult{}, err
 	}
 
-	if !options.SuppressReconcile && resolveTunWaveForReconcile() != "" {
+	if !options.SuppressReconcile && resolveWaveTunForReconcile() != "" {
 		if parsed, perr := parseHTTPSURL(server); perr == nil && parsed.Hostname() != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			if addrs, lerr := net.DefaultResolver.LookupIPAddr(ctx, parsed.Hostname()); lerr == nil {
@@ -416,7 +416,7 @@ func Connect(options ConnectOptions) (ConnectResult, error) {
 		current.Connecting = true
 		current.PID = os.Getpid()
 		if err := SaveCurrent(cacheDir, current); err == nil {
-			_ = defaultReconcileTunWave(context.Background(), "openconnect-preconnect")
+			_ = defaultReconcileWaveTun(context.Background(), "openconnect-preconnect")
 		}
 		current.Connecting = false
 		current.PID = 0
@@ -426,14 +426,14 @@ func Connect(options ConnectOptions) (ConnectResult, error) {
 	if err != nil {
 		_ = ClearCurrent(cacheDir)
 		if !options.SuppressReconcile {
-			_ = defaultReconcileTunWave(context.Background(), "openconnect-failed")
+			_ = defaultReconcileWaveTun(context.Background(), "openconnect-failed")
 		}
 		return ConnectResult{}, formatConnectError(err, logPath)
 	}
 	if err := rejectMatchingUntrackedOpenConnectSession(server); err != nil {
 		_ = ClearCurrent(cacheDir)
 		if !options.SuppressReconcile {
-			_ = defaultReconcileTunWave(context.Background(), "openconnect-failed")
+			_ = defaultReconcileWaveTun(context.Background(), "openconnect-failed")
 		}
 		return ConnectResult{}, formatConnectError(err, logPath)
 	}
@@ -441,11 +441,11 @@ func Connect(options ConnectOptions) (ConnectResult, error) {
 		if ip := net.ParseIP(strings.Trim(resolved, "[]")); ip != nil {
 			prevLen := len(current.GatewayIPs)
 			current.GatewayIPs = uniqueStrings(append(current.GatewayIPs, ip.String()))
-			if !options.SuppressReconcile && len(current.GatewayIPs) != prevLen && resolveTunWaveForReconcile() != "" {
+			if !options.SuppressReconcile && len(current.GatewayIPs) != prevLen && resolveWaveTunForReconcile() != "" {
 				current.Connecting = true
 				current.PID = os.Getpid()
 				if err := SaveCurrent(cacheDir, current); err == nil {
-					_ = defaultReconcileTunWave(context.Background(), "openconnect-preconnect")
+					_ = defaultReconcileWaveTun(context.Background(), "openconnect-preconnect")
 				}
 				current.Connecting = false
 				current.PID = 0
@@ -537,7 +537,7 @@ func Connect(options ConnectOptions) (ConnectResult, error) {
 	}
 	writeProgressf(options.ProgressWriter, "phase: connected pid=%d interface=%s", current.PID, firstNonEmpty(current.Interface, "unknown"))
 	if !options.SuppressReconcile {
-		_ = reconcileTunWaveOpenConnect(context.Background(), "openconnect-start")
+		_ = reconcileWaveTunOpenConnect(context.Background(), "openconnect-start")
 	}
 
 	return ConnectResult{
@@ -4229,7 +4229,7 @@ func cleanupFailedOpenConnectAttempt(cacheDir string, current CurrentSession, su
 	}
 	clearErr := clearCurrentOpenConnectAttempt(cacheDir, current.ID)
 	if len(suppressReconcile) == 0 || !suppressReconcile[0] {
-		_ = defaultReconcileTunWave(context.Background(), "openconnect-failed")
+		_ = defaultReconcileWaveTun(context.Background(), "openconnect-failed")
 	}
 	return errors.Join(
 		wrapOptionalError("remove failed-start pid file", removeErr),

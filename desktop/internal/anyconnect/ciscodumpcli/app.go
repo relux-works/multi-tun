@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"multi-tun/desktop/internal/anyconnect/ciscodump"
+	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/ciscodump"
 )
 
 type App struct {

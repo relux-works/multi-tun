@@ -8,6 +8,10 @@ SERVICE_NAME="multi-tun"
 
 GLOBAL_BIN_DIR="$HOME/.local/bin"
 BIN_NAMES=(
+  "wave-tun"
+  "wave-tun-configurator"
+  "tun-wave"
+  "tun-wave-configurator"
   "vless-tun"
   "ssh-proxy"
   "openconnect-tun"
@@ -18,12 +22,16 @@ BIN_NAMES=(
 )
 
 CONFIG_DIRS=(
+  "${XDG_CONFIG_HOME:-$HOME/.config}/wave-tun"
+  "${XDG_CONFIG_HOME:-$HOME/.config}/tun-wave"
   "${XDG_CONFIG_HOME:-$HOME/.config}/vless-tun"
   "${XDG_CONFIG_HOME:-$HOME/.config}/ssh-proxy"
   "${XDG_CONFIG_HOME:-$HOME/.config}/openconnect-tun"
 )
 
 CACHE_DIRS=(
+  "${XDG_CACHE_HOME:-$HOME/.cache}/wave-tun"
+  "${XDG_CACHE_HOME:-$HOME/.cache}/tun-wave"
   "${XDG_CACHE_HOME:-$HOME/.cache}/vless-tun"
   "${XDG_CACHE_HOME:-$HOME/.cache}/ssh-proxy"
   "${XDG_CACHE_HOME:-$HOME/.cache}/openconnect-tun"
@@ -31,6 +39,8 @@ CACHE_DIRS=(
 )
 
 BUILD_ARTIFACTS=(
+  "$PROJECT_ROOT/wave-tun"
+  "$PROJECT_ROOT/tun-wave"
   "$PROJECT_ROOT/vless-tun"
   "$PROJECT_ROOT/ssh-proxy"
   "$PROJECT_ROOT/openconnect-tun"
@@ -54,10 +64,10 @@ Removes the managed installed binary symlinks.
 Config, cache, keychain secrets, and repo build artifacts are preserved by default.
 
 Options:
-  --purge-config    Remove ~/.config/vless-tun, ~/.config/ssh-proxy, and ~/.config/openconnect-tun
-  --purge-cache     Remove ~/.cache/vless-tun, ~/.cache/ssh-proxy, ~/.cache/openconnect-tun, ~/.cache/cisco-dump
+  --purge-config    Remove ~/.config/wave-tun, ~/.config/tun-wave, ~/.config/vless-tun, ~/.config/ssh-proxy, and ~/.config/openconnect-tun
+  --purge-cache     Remove ~/.cache/wave-tun, ~/.cache/tun-wave, ~/.cache/vless-tun, ~/.cache/ssh-proxy, ~/.cache/openconnect-tun, ~/.cache/cisco-dump
   --purge-keychain  Delete openconnect auth accounts referenced by the current config
-  --purge-builds    Remove repo-local built binaries (./vless-tun, ./ssh-proxy, ./openconnect-tun, ./dump, ./cisco-dump, ./vpn-core, ./vpn-auth)
+  --purge-builds    Remove repo-local built binaries (./wave-tun, ./tun-wave, ./vless-tun, ./ssh-proxy, ./openconnect-tun, ./dump, ./cisco-dump, ./vpn-core, ./vpn-auth)
   --dry-run         Print actions without deleting anything
   -h, --help        Show this help
 EOF
@@ -156,7 +166,7 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-log "=== multi-tun deinit ==="
+log "=== wave-tun deinit ==="
 
 for bin_name in "${BIN_NAMES[@]}"; do
   remove_managed_path "$GLOBAL_BIN_DIR/$bin_name" "global bin"

@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"multi-tun/desktop/internal/vless/session"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
 )
 
 func (a *App) runReconcile(args []string) int {

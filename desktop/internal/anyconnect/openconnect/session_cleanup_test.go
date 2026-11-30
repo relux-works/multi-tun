@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"multi-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
 )
 
 func holdStartupFlockForTest(t *testing.T, cache string) {
