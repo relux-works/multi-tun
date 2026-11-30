@@ -12,15 +12,13 @@ import (
 	"multi-tun/desktop/internal/vless/model"
 )
 
-// directDNSServer is the plain-UDP resolver behind dns-direct. A "local" DNS
-// server follows the macOS primary resolver, and the networksetup DNS handoff
-// points that resolver back into the TUN, so local lookups re-entered
-// hijack-dns and looped. The address is also excluded from the TUN routes so
-// dns-direct queries cannot be captured even when the direct dialer is not
-// bound to the physical interface.
+// Default direct DNS constants mirror config.DefaultDirectDNS*. Runtime rendering
+// reads the effective declarative values from cfg.DirectResolver(), defaulting
+// to plain UDP 77.88.8.8:53 with 77.88.8.8/32 excluded from the TUN routes so
+// dns-direct never re-enters macOS's TUN-directed system resolver.
 const (
-	directDNSServer       = "77.88.8.8"
-	directDNSRouteExclude = directDNSServer + "/32"
+	directDNSServer       = config.DefaultDirectDNSAddress
+	directDNSRouteExclude = config.DefaultDirectDNSRouteExclude
 )
 
 type OverlayDNS struct {
@@ -117,8 +115,13 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 	overlayDNS := normalizeOverlayDNS(options.OverlayDNS)
 	useOverlayDNS := mode == config.RenderModeTun && overlayDNS != nil
 	proxyResolver := cfg.ProxyResolver()
-	if backend.AWG && (proxyResolver.Address == "1.1.1.1" || proxyResolver.Address == "8.8.8.8") {
+	proxyType := strings.ToLower(strings.TrimSpace(proxyResolver.Type))
+	if backend.AWG && proxyType == "" && (proxyResolver.Address == "1.1.1.1" || proxyResolver.Address == "8.8.8.8") {
 		proxyResolver.Address = "8.8.4.4"
+	}
+	directResolver := cfg.DirectResolver()
+	if err := config.ValidateDirectResolver(directResolver); err != nil {
+		return nil, err
 	}
 
 	if backend.Outbound == nil {
@@ -134,38 +137,67 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 	useOverlayBypassDNSRules := useOverlayDNS && len(overlayDNS.BypassDomains) > 0
 	upstreamRouteExcludes := normalizeRouteExcludes(backend.UpstreamRouteExcludes)
 
-	dnsProxyServer := map[string]any{
-		"type":        "tls",
-		"tag":         "dns-proxy",
-		"server":      proxyResolver.Address,
-		"server_port": proxyResolver.Port,
-		"detour":      "proxy",
-		"tls": map[string]any{
-			"enabled":     true,
-			"server_name": proxyResolver.TLSServerName,
-		},
-	}
-	if backend.AWG {
-		// Inside the encrypted AmneziaWG tunnel, use TCP port 53 over SOCKS5 so
-		// Amnezia's in-tunnel DNS unblocker (rewriting Google AI / Gemini domains
-		// to its clean US relay IP 38.88.219.87) is preserved instead of being
-		// bypassed by DoT:853.
+	var dnsProxyServer map[string]any
+	switch proxyType {
+	case "tcp", "udp":
+		port := proxyResolver.Port
+		if port <= 0 {
+			port = 53
+		}
 		dnsProxyServer = map[string]any{
-			"type":        "tcp",
+			"type":        proxyType,
 			"tag":         "dns-proxy",
 			"server":      proxyResolver.Address,
-			"server_port": 53,
+			"server_port": port,
 			"detour":      "proxy",
 		}
+	case "tls":
+		dnsProxyServer = map[string]any{
+			"type":        "tls",
+			"tag":         "dns-proxy",
+			"server":      proxyResolver.Address,
+			"server_port": proxyResolver.Port,
+			"detour":      "proxy",
+			"tls": map[string]any{
+				"enabled":     true,
+				"server_name": proxyResolver.TLSServerName,
+			},
+		}
+	default:
+		if backend.AWG {
+			// Inside the encrypted AmneziaWG tunnel, default to TCP port 53 over SOCKS5
+			// so in-tunnel DNS unblocking is preserved unless dns.proxy_resolver.type
+			// explicitly overrides the transport.
+			dnsProxyServer = map[string]any{
+				"type":        "tcp",
+				"tag":         "dns-proxy",
+				"server":      proxyResolver.Address,
+				"server_port": 53,
+				"detour":      "proxy",
+			}
+		} else {
+			dnsProxyServer = map[string]any{
+				"type":        "tls",
+				"tag":         "dns-proxy",
+				"server":      proxyResolver.Address,
+				"server_port": proxyResolver.Port,
+				"detour":      "proxy",
+				"tls": map[string]any{
+					"enabled":     true,
+					"server_name": proxyResolver.TLSServerName,
+				},
+			}
+		}
 	}
-	// dns-direct is always rendered: the direct outbound resolves through it in
-	// every mode, including while an overlay (corporate) resolver is active.
+	// dns-direct is always rendered from declarative cfg.DirectResolver(): the
+	// direct outbound resolves through it in every mode, including while an
+	// overlay (corporate) resolver is active.
 	dnsServers := []any{
 		map[string]any{
-			"type":        "udp",
+			"type":        directResolver.Type,
 			"tag":         "dns-direct",
-			"server":      directDNSServer,
-			"server_port": 53,
+			"server":      directResolver.Address,
+			"server_port": directResolver.Port,
 			"detour":      "direct",
 		},
 		dnsProxyServer,
@@ -234,6 +266,7 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 	if mode == config.RenderModeTun {
 		directProcessNames = append(directProcessNames, "openconnect")
 	}
+	directProcessNames = append(directProcessNames, cfg.NormalizedDirectProcessNames()...)
 	routeRules := append(processNameDirectRules(directProcessNames), baseRouteRules(cfg, mode)...)
 
 	if len(upstreamRouteExcludes) > 0 {
@@ -355,9 +388,14 @@ func renderWithProxyOutbound(cfg config.ProjectConfig, profile model.Profile, op
 	if err != nil {
 		return nil, err
 	}
-	dnsStrategy := "prefer_ipv4"
+	dnsStrategy := cfg.DNSStrategy()
+	if dnsStrategy == "" {
+		dnsStrategy = "prefer_ipv4"
+		if backend.AWG {
+			dnsStrategy = "ipv4_only"
+		}
+	}
 	if backend.AWG {
-		dnsStrategy = "ipv4_only"
 		if len(inbounds) > 0 {
 			if inb, ok := inbounds[0].(map[string]any); ok {
 				addrs, _ := inb["address"].([]string)
@@ -578,7 +616,7 @@ func buildInbounds(cfg config.ProjectConfig, overlayDNS *OverlayDNS, upstreamRou
 		"address":        cfg.TunAddresses(),
 		"auto_route":     true,
 		"strict_route":   true,
-		"mtu":            1400,
+		"mtu":            cfg.TunMTU(),
 	}
 	if stack := cfg.TunStack(); stack != "" {
 		inbound["stack"] = stack
@@ -588,14 +626,17 @@ func buildInbounds(cfg config.ProjectConfig, overlayDNS *OverlayDNS, upstreamRou
 		routeExcludes = append(routeExcludes, overlayDNS.RouteExcludes...)
 	}
 	routeExcludes = append(routeExcludes, cfg.NormalizedRoutes()...)
-	routeExcludes = append(routeExcludes, directDNSRouteExclude)
+	routeExcludes = append(routeExcludes, cfg.TunRouteExcludeAddresses()...)
+	if excl := cfg.DirectResolver().RouteExcludeCIDR; excl != "" {
+		routeExcludes = append(routeExcludes, excl)
+	}
 	normExcludes := normalizeRouteExcludes(routeExcludes)
 	inbound["route_exclude_address"] = normExcludes
-	inbound["address"] = avoidExcludedTunAddresses(cfg.TunAddresses(), normExcludes)
+	inbound["address"] = avoidExcludedTunAddresses(cfg.TunAddresses(), normExcludes, cfg.TunFallbackAddress())
 	return []any{inbound}, nil
 }
 
-func avoidExcludedTunAddresses(addresses, excludes []string) []string {
+func avoidExcludedTunAddresses(addresses, excludes []string, fallback string) []string {
 	var exPrefixes []netip.Prefix
 	for _, raw := range excludes {
 		if p, err := netip.ParsePrefix(strings.TrimSpace(raw)); err == nil {
@@ -605,6 +646,9 @@ func avoidExcludedTunAddresses(addresses, excludes []string) []string {
 	if len(exPrefixes) == 0 {
 		return addresses
 	}
+	if strings.TrimSpace(fallback) == "" {
+		fallback = config.DefaultTunFallbackAddress
+	}
 	out := make([]string, len(addresses))
 	for i, raw := range addresses {
 		out[i] = raw
@@ -613,8 +657,8 @@ func avoidExcludedTunAddresses(addresses, excludes []string) []string {
 			continue
 		}
 		for _, ex := range exPrefixes {
-			if ex.Contains(p.Addr()) {
-				out[i] = "198.18.0.1/30"
+			if p.Overlaps(ex) {
+				out[i] = fallback
 				break
 			}
 		}
@@ -630,6 +674,9 @@ func normalizeRouteExcludes(values []string) []string {
 		if value == "" {
 			continue
 		}
+		if pfx, err := netip.ParsePrefix(value); err == nil {
+			value = pfx.Masked().String()
+		}
 		if _, ok := seen[value]; ok {
 			continue
 		}
@@ -637,6 +684,99 @@ func normalizeRouteExcludes(values []string) []string {
 		result = append(result, value)
 	}
 	return result
+}
+
+// ValidateDirectDNSContract verifies the loop-free direct-DNS invariants on a
+// rendered sing-box JSON document against the expected DirectDNSConfig.
+func ValidateDirectDNSContract(rendered []byte, want config.DirectDNSConfig) error {
+	var root map[string]any
+	if err := json.Unmarshal(rendered, &root); err != nil {
+		return fmt.Errorf("parse rendered sing-box config: %w", err)
+	}
+	dns, ok := root["dns"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("rendered sing-box config missing dns section")
+	}
+	servers, ok := dns["servers"].([]any)
+	if !ok {
+		return fmt.Errorf("rendered sing-box config missing dns.servers")
+	}
+	tags := map[string]int{}
+	for _, raw := range servers {
+		server, _ := raw.(map[string]any)
+		tag, _ := server["tag"].(string)
+		tags[tag]++
+		if server["type"] == "local" {
+			return fmt.Errorf("dns server %q uses forbidden local system resolver: %v", tag, server)
+		}
+		if tag == "dns-direct" {
+			if server["type"] != want.Type || server["server"] != want.Address || server["server_port"] != float64(want.Port) || server["detour"] != "direct" {
+				return fmt.Errorf("dns-direct = %v, want %s %s:%d via direct", server, want.Type, want.Address, want.Port)
+			}
+		}
+	}
+	if tags["dns-direct"] != 1 {
+		return fmt.Errorf("dns-direct rendered %d times, want 1", tags["dns-direct"])
+	}
+	var refs []string
+	if finalRef, ok := dns["final"].(string); ok && finalRef != "" {
+		refs = append(refs, finalRef)
+	}
+	if route, ok := root["route"].(map[string]any); ok {
+		if defRes, ok := route["default_domain_resolver"].(map[string]any); ok {
+			if srvRef, ok := defRes["server"].(string); ok && srvRef != "" {
+				refs = append(refs, srvRef)
+			}
+		}
+	}
+	directOutboundFound := false
+	if outbounds, ok := root["outbounds"].([]any); ok {
+		for _, raw := range outbounds {
+			ob, _ := raw.(map[string]any)
+			if ref, ok := ob["domain_resolver"].(string); ok && ref != "" {
+				refs = append(refs, ref)
+			}
+			if ob["tag"] == "direct" {
+				directOutboundFound = true
+				if ob["domain_resolver"] != "dns-direct" {
+					return fmt.Errorf("direct outbound domain_resolver = %v, want dns-direct", ob["domain_resolver"])
+				}
+			}
+		}
+	}
+	if !directOutboundFound {
+		return fmt.Errorf("rendered sing-box config missing direct outbound")
+	}
+	if rules, ok := dns["rules"].([]any); ok {
+		for _, raw := range rules {
+			if ref, ok := raw.(map[string]any)["server"].(string); ok && ref != "" {
+				refs = append(refs, ref)
+			}
+		}
+	}
+	for _, ref := range refs {
+		if tags[ref] == 0 {
+			return fmt.Errorf("resolver %q referenced but not rendered", ref)
+		}
+	}
+	inbounds, ok := root["inbounds"].([]any)
+	if !ok || len(inbounds) == 0 {
+		return fmt.Errorf("rendered sing-box config missing tun inbound")
+	}
+	tun, _ := inbounds[0].(map[string]any)
+	if tun["type"] == "tun" {
+		excludes, _ := tun["route_exclude_address"].([]any)
+		found := 0
+		for _, raw := range excludes {
+			if raw == want.RouteExcludeCIDR {
+				found++
+			}
+		}
+		if found != 1 {
+			return fmt.Errorf("route_exclude_address = %v, want %s exactly once", excludes, want.RouteExcludeCIDR)
+		}
+	}
+	return nil
 }
 
 func Write(path string, data []byte) error {

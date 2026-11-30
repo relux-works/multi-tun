@@ -24,6 +24,8 @@ This repo also keeps live notes from previous VPN investigations:
 
 Release notes and migration guidance live in [`RELEASE_NOTES.md`](RELEASE_NOTES.md).
 
+Split-horizon dual-tunnel, loop-free DNS, anti-bot DSL, and declarative configurator architecture live in [`docs/SPLIT_HORIZON_ARCHITECTURE.md`](docs/SPLIT_HORIZON_ARCHITECTURE.md).
+
 Operational instructions live under [`instructions/`](instructions/README.md):
 
 - [`instructions/docker-desktop-private-registry.md`](instructions/docker-desktop-private-registry.md)
@@ -662,7 +664,7 @@ Resolves the selected profile from the cached subscription by default and writes
 
 - a TUN inbound
 - proxy detour for the rest of the traffic
-- direct DNS (`dns-direct`) as plain UDP to `77.88.8.8:53` dialed through the direct outbound, with `77.88.8.8/32` always excluded from the TUN routes. It never uses the macOS system resolver: the DNS handoff points that resolver back into the TUN, so system-resolver lookups re-entered `hijack-dns` and looped. The direct outbound resolves hostnames through `dns-direct`, also while an overlay (corporate) resolver is active
+- direct DNS (`dns-direct`) configured declaratively via `dns.direct_resolver` (or `tun-wave config dns direct set`), defaulting to plain UDP `77.88.8.8:53` dialed through the direct outbound with `77.88.8.8/32` (or an explicit covering `route_exclude_cidr`) excluded from the TUN routes. `"type": "local"` is strictly refused: macOS DNS handoff points the system resolver back into the TUN, so system-resolver lookups re-entered `hijack-dns` and looped. The direct outbound resolves hostnames through `dns-direct`, also while an overlay (corporate) resolver is active. See [`docs/SPLIT_HORIZON_ARCHITECTURE.md`](docs/SPLIT_HORIZON_ARCHITECTURE.md) for the full split-horizon DNS, TUN precedence, anti-bot DSL, and configurator architecture
 - direct outbound for configured suffix bypasses
 - automatic direct routing and TUN route exclusion for IP-literal upstream VLESS endpoints, so the proxy server itself is not captured by broad full-TUN routes
 - default route sniffing, unless disabled through `singbox.sniff`

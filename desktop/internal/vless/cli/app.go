@@ -592,7 +592,7 @@ func (a *App) printUsage() {
 	fmt.Fprintf(a.stdout, "  %s render [--config path] [--server name | server [profile]] [--profile name] [--selector selector] [--transport tcp|grpc] [--output path] [--refresh]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s failclosed status|apply|on|off [--config path]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s guard on|off|status [--config path]\n", a.programName)
-	fmt.Fprintf(a.stdout, "  %s config guide|schema|query|eval|mutate|batch|rule|catalog|guard|validate|preview [--config path]\n", a.programName)
+	fmt.Fprintf(a.stdout, "  %s config guide|schema|query|eval|mutate|batch|rule|catalog|guard|dns|tun|validate|preview [--config path]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s auth <server|migrate> [--stdin | --clipboard | --check | --delete] [--service name] [--fallback-service name] [--account name] [--allow-placeholder]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s doctor [--config path] [--json]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s trace [--config path] [--json] [--timeout duration] [--http-scheme https|http] [--no-http] <host>\n", a.programName)
