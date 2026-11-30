@@ -56,6 +56,10 @@ func (a *App) runConfig(args []string) int {
 		return a.runConfigCatalog(rest)
 	case "guard", "guards":
 		return a.runConfigGuard(rest)
+	case "dns":
+		return a.runConfigDNS(rest)
+	case "tun":
+		return a.runConfigTUN(rest)
 	case "validate":
 		return a.runConfigValidate(rest)
 	case "preview":
@@ -80,13 +84,15 @@ func (a *App) printConfigUsage() {
 	fmt.Fprintln(a.stdout, "Usage:")
 	fmt.Fprintf(a.stdout, "  %s guide [--with-status] [--config path] [--json]\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s schema [--config path]\n", prefix)
-	fmt.Fprintf(a.stdout, "  %s query <config.get|rules.list|catalog.list|guards.list|tunnels.list|rules.eval> [json] [--host host] [--ip ip] [--tunnel id] [--config path]\n", prefix)
+	fmt.Fprintf(a.stdout, "  %s query <config.get|rules.list|catalog.list|guards.list|tunnels.list|dns.get|tun.get|rules.eval> [json] [--host host] [--ip ip] [--tunnel id] [--config path]\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s eval <host> [--ip ip] [--tunnel id] [--config path] [--json]\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s mutate <json|-> [--config path] [--no-apply] [--dry-run] [--json]\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s batch <json|-> [--config path] [--no-apply] [--dry-run] [--json]\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s rule list|upsert|delete|eval ...\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s catalog list|upsert|delete ...\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s guard list|upsert|delete ...\n", prefix)
+	fmt.Fprintf(a.stdout, "  %s dns get | direct set ... | proxy set ... | strategy set <strategy>\n", prefix)
+	fmt.Fprintf(a.stdout, "  %s tun get | set ... | exclude list|add|remove <cidr...>\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s validate [--strict] [--config path] [--json]\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s preview [--tunnel id] [--config path] [--json]\n", prefix)
 }
@@ -181,21 +187,26 @@ func (a *App) runConfigGuide(args []string) int {
 	prefix := a.configCmdPrefix()
 
 	type guideStatus struct {
-		ConfigPath      string               `json:"config_path"`
-		ConfigPresent   bool                 `json:"config_present"`
-		Valid           bool                 `json:"valid"`
-		ValidationError string               `json:"validation_error,omitempty"`
-		RefusalCode     string               `json:"refusal_code,omitempty"`
-		CatalogCount    int                  `json:"catalog_count"`
-		CatalogIDs      []string             `json:"catalog_ids,omitempty"`
-		RulesCount      int                  `json:"rules_count"`
-		Rules           []config.RoutingRule `json:"rules,omitempty"`
-		BypassSuffixes  int                  `json:"bypass_suffixes"`
-		DirectRoutes    int                  `json:"direct_routes"`
-		GuardEnabled    bool                 `json:"guard_enabled"`
-		GuardServices   []string             `json:"guard_services,omitempty"`
-		AllowedTunnels  []string             `json:"allowed_tunnels,omitempty"`
-		KnownTunnels    []string             `json:"known_tunnels,omitempty"`
+		ConfigPath       string                 `json:"config_path"`
+		ConfigPresent    bool                   `json:"config_present"`
+		Valid            bool                   `json:"valid"`
+		ValidationError  string                 `json:"validation_error,omitempty"`
+		RefusalCode      string                 `json:"refusal_code,omitempty"`
+		CatalogCount     int                    `json:"catalog_count"`
+		CatalogIDs       []string               `json:"catalog_ids,omitempty"`
+		RulesCount       int                    `json:"rules_count"`
+		Rules            []config.RoutingRule   `json:"rules,omitempty"`
+		BypassSuffixes   int                    `json:"bypass_suffixes"`
+		DirectRoutes     int                    `json:"direct_routes"`
+		GuardEnabled     bool                   `json:"guard_enabled"`
+		GuardServices    []string               `json:"guard_services,omitempty"`
+		AllowedTunnels   []string               `json:"allowed_tunnels,omitempty"`
+		KnownTunnels     []string               `json:"known_tunnels,omitempty"`
+		DirectDNS        config.DirectDNSConfig `json:"direct_dns"`
+		ProxyDNS         config.ProxyDNSConfig  `json:"proxy_dns"`
+		DNSStrategy      string                 `json:"dns_strategy,omitempty"`
+		TunMTU           int                    `json:"tun_mtu"`
+		TunRouteExcludes []string               `json:"tun_route_excludes,omitempty"`
 	}
 
 	var status *guideStatus
@@ -230,6 +241,11 @@ func (a *App) runConfigGuide(args []string) int {
 			st.BypassSuffixes = len(cfg.NormalizedBypassSuffixes())
 			st.DirectRoutes = len(cfg.NormalizedRoutes())
 			st.KnownTunnels = cfg.KnownTunnels()
+			st.DirectDNS = cfg.DirectResolver()
+			st.ProxyDNS = cfg.ProxyResolver()
+			st.DNSStrategy = cfg.DNSStrategy()
+			st.TunMTU = cfg.TunMTU()
+			st.TunRouteExcludes = effectiveStaticRouteExcludes(cfg)
 			if fc, ferr := cfg.FailClosedPolicy(); ferr == nil {
 				st.GuardEnabled = fc.Enabled
 				st.AllowedTunnels = fc.AllowedTunnels
@@ -289,8 +305,10 @@ func (a *App) runConfigGuide(args []string) int {
 
 	fmt.Fprintln(a.stdout, "## Commands")
 	fmt.Fprintf(a.stdout, "- Discover schema: `%s schema`\n", prefix)
-	fmt.Fprintf(a.stdout, "- Query state: `%s query <config.get|rules.list|catalog.list|guards.list|tunnels.list|rules.eval>`\n", prefix)
+	fmt.Fprintf(a.stdout, "- Query state: `%s query <config.get|rules.list|catalog.list|guards.list|tunnels.list|dns.get|tun.get|rules.eval>`\n", prefix)
 	fmt.Fprintf(a.stdout, "- Evaluate host: `%s eval <host> [--tunnel amnezia/us] [--json]`\n", prefix)
+	fmt.Fprintf(a.stdout, "- Configure direct/proxy DNS: `%s dns get` | `%s dns direct set --address <ip> --port 53 --type udp` | `%s dns proxy set ...` | `%s dns strategy set <strategy>`\n", prefix, prefix, prefix, prefix)
+	fmt.Fprintf(a.stdout, "- Configure TUN MTU & route excludes: `%s tun get` | `%s tun set --mtu 1400` | `%s tun exclude add|remove <cidr...>`\n", prefix, prefix, prefix)
 	fmt.Fprintf(a.stdout, "- Upsert rule: `%s rule upsert --id <id> --when \"<dsl>\" --action direct|proxy|reject [--description \"...\"] [--no-apply] [--dry-run]`\n", prefix)
 	fmt.Fprintf(a.stdout, "- Delete rule: `%s rule delete --id <id> [--no-apply]`\n", prefix)
 	fmt.Fprintf(a.stdout, "- Upsert catalog ref: `%s catalog upsert --id <id> --when \"<dsl>\" [--no-apply]`\n", prefix)
@@ -314,6 +332,14 @@ func (a *App) runConfigGuide(args []string) int {
 				fmt.Fprintf(a.stdout, "  - `%s` [enabled=%t action=%s]: `%s`\n", r.ID, r.IsEnabled(), r.NormalizedAction(), r.When)
 			}
 		}
+		fmt.Fprintf(a.stdout, "- **Direct DNS:** `%s %s:%d` (TUN route exclude: `%s`)\n",
+			status.DirectDNS.Type, status.DirectDNS.Address, status.DirectDNS.Port, status.DirectDNS.RouteExcludeCIDR)
+		fmt.Fprintf(a.stdout, "- **Proxy DNS:** `%s:%d` (type=%s, tls_server_name=%s, strategy=%s)\n",
+			status.ProxyDNS.Address, status.ProxyDNS.Port,
+			defaultIfEmpty(status.ProxyDNS.Type, "auto"),
+			defaultIfEmpty(status.ProxyDNS.TLSServerName, "none"),
+			defaultIfEmpty(status.DNSStrategy, "auto"))
+		fmt.Fprintf(a.stdout, "- **TUN:** mtu=%d, effective_route_excludes=[%s]\n", status.TunMTU, joinOrNone(status.TunRouteExcludes))
 		fmt.Fprintf(a.stdout, "- **Legacy Routing:** bypass_suffixes=%d, direct_routes=%d\n", status.BypassSuffixes, status.DirectRoutes)
 		fmt.Fprintf(a.stdout, "- **Fail-Closed Guard:** enabled=%t, services=[%s], allowed_tunnels=[%s]\n",
 			status.GuardEnabled, joinOrNone(status.GuardServices), joinOrNone(status.AllowedTunnels))
@@ -373,7 +399,23 @@ func (a *App) runConfigSchema(args []string) int {
 			},
 			"routing.bypass_suffixes":         "Legacy domain suffixes routed direct (preserved for backward compatibility).",
 			"routing.bypass_exclude_suffixes": "Domain suffixes forced through proxy even when matching bypasses.",
-			"routing.routes":                  "Legacy CIDR prefixes routed direct.",
+			"routing.routes":                  "Legacy CIDR prefixes routed direct and excluded from TUN routes.",
+			"routing.direct_process_names":    "Extra local process names bypassed directly around the TUN.",
+			"dns.direct_resolver": map[string]any{
+				"fields":      []string{"type", "address", "port", "route_exclude_cidr"},
+				"defaults":    map[string]any{"type": config.DefaultDirectDNSType, "address": config.DefaultDirectDNSAddress, "port": config.DefaultDirectDNSPort, "route_exclude_cidr": config.DefaultDirectDNSRouteExclude},
+				"description": "Loop-free plain UDP/TCP resolver for dns-direct (local is forbidden; route_exclude_cidr defaults to <address>/32 or /128 and must contain address).",
+			},
+			"dns.proxy_resolver": map[string]any{
+				"fields":      []string{"type", "address", "port", "tls_server_name"},
+				"description": "In-tunnel resolver for dns-proxy (type tls|tcp|udp|auto; also overridable per servers.<name>.dns and servers.<name>.profiles.<profile>.dns).",
+			},
+			"dns.strategy": "Optional sing-box DNS strategy override: prefer_ipv4, ipv4_only, ipv6_only, prefer_ipv6, or auto.",
+			"network.tun": map[string]any{
+				"fields":      []string{"interface_name", "addresses", "stack", "mtu", "route_exclude_address", "fallback_address"},
+				"defaults":    map[string]any{"mtu": config.DefaultTunMTU, "fallback_address": config.DefaultTunFallbackAddress},
+				"description": "Declarative TUN inbound settings and kernel-level route_exclude_address CIDRs.",
+			},
 			"fail_closed": map[string]any{
 				"fields":      []string{"enabled", "tunnel_interface", "allowed_tunnels", "catalog", "services", "rules"},
 				"rule_fields": []string{"name", "domains", "hosts", "cidrs", "allowed_tunnels", "when"},
@@ -392,16 +434,25 @@ func (a *App) runConfigSchema(args []string) int {
 			"catalog.list": map[string]any{"description": "List all catalog entries with canonical expressions and dependency refs."},
 			"guards.list":  map[string]any{"description": "List fail_closed guard policy, services, and DSL rules."},
 			"tunnels.list": map[string]any{"description": "List configured tunnel servers, profiles, current selection, and stack."},
+			"dns.get":      map[string]any{"description": "Inspect effective direct_resolver, proxy_resolver, and DNS strategy."},
+			"tun.get":      map[string]any{"description": "Inspect TUN interface, MTU, stack, fallback_address, and explicit/effective route_exclude_address."},
 			"rules.eval":   map[string]any{"params": []string{"host", "ips?", "tunnels?"}, "description": "Evaluate host/IP/tunnel through guards, DSL rules, and legacy routing with full ExplainTrace."},
 		},
 		"mutate_ops": map[string]any{
-			"rules.upsert":   map[string]any{"params": []string{"id", "when", "action", "outbound?", "dns_server?", "enabled?", "description?"}},
-			"rules.delete":   map[string]any{"params": []string{"id"}},
-			"catalog.upsert": map[string]any{"params": []string{"id", "when?", "tunnels?", "description?"}},
-			"catalog.delete": map[string]any{"params": []string{"id"}},
-			"guards.upsert":  map[string]any{"params": []string{"name", "when?", "domains?", "hosts?", "cidrs?", "allowed_tunnels?"}},
-			"guards.delete":  map[string]any{"params": []string{"name"}},
-			"tx.batch":       map[string]any{"params": []string{"ops"}},
+			"rules.upsert":          map[string]any{"params": []string{"id", "when", "action", "outbound?", "dns_server?", "enabled?", "description?"}},
+			"rules.delete":          map[string]any{"params": []string{"id"}},
+			"catalog.upsert":        map[string]any{"params": []string{"id", "when?", "tunnels?", "description?"}},
+			"catalog.delete":        map[string]any{"params": []string{"id"}},
+			"guards.upsert":         map[string]any{"params": []string{"name", "when?", "domains?", "hosts?", "cidrs?", "allowed_tunnels?"}},
+			"guards.delete":         map[string]any{"params": []string{"name"}},
+			"dns.direct.set":        map[string]any{"params": []string{"address?", "port?", "type?", "route_exclude_cidr?"}},
+			"dns.proxy.set":         map[string]any{"params": []string{"address?", "port?", "type?", "tls_server_name?"}},
+			"dns.strategy.set":      map[string]any{"params": []string{"strategy"}},
+			"tun.set":               map[string]any{"params": []string{"mtu?", "stack?", "fallback_address?"}},
+			"tun.exclude.add":       map[string]any{"params": []string{"cidrs"}},
+			"tun.exclude.remove":    map[string]any{"params": []string{"cidrs"}},
+			"routing.processes.set": map[string]any{"params": []string{"process_names"}},
+			"tx.batch":              map[string]any{"params": []string{"ops"}},
 		},
 	}
 	return writeConfigJSON(a.stdout, schema)
@@ -429,7 +480,7 @@ func (a *App) runConfigQuery(args []string) int {
 	}
 	pos := fs.Args()
 	if len(pos) == 0 || len(pos) > 2 {
-		fmt.Fprintf(a.stderr, "usage: %s query <config.get|rules.list|catalog.list|guards.list|tunnels.list|rules.eval> [json] [--host host] [--config path]\n", a.configCmdPrefix())
+		fmt.Fprintf(a.stderr, "usage: %s query <config.get|rules.list|catalog.list|guards.list|tunnels.list|dns.get|tun.get|rules.eval> [json] [--host host] [--config path]\n", a.configCmdPrefix())
 		return 2
 	}
 	op := strings.ToLower(strings.TrimSpace(pos[0]))
@@ -471,6 +522,10 @@ func (a *App) runConfigQuery(args []string) int {
 		return writeConfigJSON(a.stdout, buildGuardsView(resolvedPath, cfg))
 	case "tunnels.list":
 		return writeConfigJSON(a.stdout, buildTunnelsView(resolvedPath, cfg))
+	case "dns.get":
+		return writeConfigJSON(a.stdout, buildDNSView(resolvedPath, cfg))
+	case "tun.get":
+		return writeConfigJSON(a.stdout, buildTUNView(resolvedPath, cfg))
 	case "rules.eval":
 		host := strings.TrimSpace(*hostFlag)
 		ips := splitCommaList(*ipFlag)
@@ -640,6 +695,18 @@ type mutateOpWire struct {
 	CIDRs          []string            `json:"cidrs,omitempty"`
 	AllowedTunnels []string            `json:"allowed_tunnels,omitempty"`
 
+	// DNS / TUN / Process bypass fields
+	Address          *string  `json:"address,omitempty"`
+	Port             *int     `json:"port,omitempty"`
+	ResolverType     *string  `json:"type,omitempty"`
+	TLSServerName    *string  `json:"tls_server_name,omitempty"`
+	RouteExcludeCIDR *string  `json:"route_exclude_cidr,omitempty"`
+	Strategy         *string  `json:"strategy,omitempty"`
+	MTU              *int     `json:"mtu,omitempty"`
+	Stack            *string  `json:"stack,omitempty"`
+	FallbackAddress  *string  `json:"fallback_address,omitempty"`
+	ProcessNames     []string `json:"process_names,omitempty"`
+
 	// Batch ops
 	Ops []mutateOpWire `json:"ops,omitempty"`
 }
@@ -648,24 +715,34 @@ type mutateOpWire struct {
 // or a native JSON AST object for `when`.
 func (m *mutateOpWire) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Op             string               `json:"op"`
-		Rule           *config.RoutingRule  `json:"rule,omitempty"`
-		ID             string               `json:"id,omitempty"`
-		When           json.RawMessage      `json:"when,omitempty"`
-		Action         string               `json:"action,omitempty"`
-		Outbound       string               `json:"outbound,omitempty"`
-		DNSServer      string               `json:"dns_server,omitempty"`
-		Enabled        *bool                `json:"enabled,omitempty"`
-		Description    string               `json:"description,omitempty"`
-		Entry          *config.CatalogEntry `json:"entry,omitempty"`
-		Tunnels        []string             `json:"tunnels,omitempty"`
-		Guard          *failclosed.Service  `json:"guard,omitempty"`
-		Name           string               `json:"name,omitempty"`
-		Domains        []string             `json:"domains,omitempty"`
-		Hosts          []string             `json:"hosts,omitempty"`
-		CIDRs          []string             `json:"cidrs,omitempty"`
-		AllowedTunnels []string             `json:"allowed_tunnels,omitempty"`
-		Ops            []mutateOpWire       `json:"ops,omitempty"`
+		Op               string               `json:"op"`
+		Rule             *config.RoutingRule  `json:"rule,omitempty"`
+		ID               string               `json:"id,omitempty"`
+		When             json.RawMessage      `json:"when,omitempty"`
+		Action           string               `json:"action,omitempty"`
+		Outbound         string               `json:"outbound,omitempty"`
+		DNSServer        string               `json:"dns_server,omitempty"`
+		Enabled          *bool                `json:"enabled,omitempty"`
+		Description      string               `json:"description,omitempty"`
+		Entry            *config.CatalogEntry `json:"entry,omitempty"`
+		Tunnels          []string             `json:"tunnels,omitempty"`
+		Guard            *failclosed.Service  `json:"guard,omitempty"`
+		Name             string               `json:"name,omitempty"`
+		Domains          []string             `json:"domains,omitempty"`
+		Hosts            []string             `json:"hosts,omitempty"`
+		CIDRs            []string             `json:"cidrs,omitempty"`
+		AllowedTunnels   []string             `json:"allowed_tunnels,omitempty"`
+		Address          *string              `json:"address,omitempty"`
+		Port             *int                 `json:"port,omitempty"`
+		ResolverType     *string              `json:"type,omitempty"`
+		TLSServerName    *string              `json:"tls_server_name,omitempty"`
+		RouteExcludeCIDR *string              `json:"route_exclude_cidr,omitempty"`
+		Strategy         *string              `json:"strategy,omitempty"`
+		MTU              *int                 `json:"mtu,omitempty"`
+		Stack            *string              `json:"stack,omitempty"`
+		FallbackAddress  *string              `json:"fallback_address,omitempty"`
+		ProcessNames     []string             `json:"process_names,omitempty"`
+		Ops              []mutateOpWire       `json:"ops,omitempty"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -681,24 +758,34 @@ func (m *mutateOpWire) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*m = mutateOpWire{
-		Op:             raw.Op,
-		Rule:           raw.Rule,
-		ID:             raw.ID,
-		When:           whenStr,
-		Action:         raw.Action,
-		Outbound:       raw.Outbound,
-		DNSServer:      raw.DNSServer,
-		Enabled:        raw.Enabled,
-		Description:    raw.Description,
-		Entry:          raw.Entry,
-		Tunnels:        raw.Tunnels,
-		Guard:          raw.Guard,
-		Name:           raw.Name,
-		Domains:        raw.Domains,
-		Hosts:          raw.Hosts,
-		CIDRs:          raw.CIDRs,
-		AllowedTunnels: raw.AllowedTunnels,
-		Ops:            raw.Ops,
+		Op:               raw.Op,
+		Rule:             raw.Rule,
+		ID:               raw.ID,
+		When:             whenStr,
+		Action:           raw.Action,
+		Outbound:         raw.Outbound,
+		DNSServer:        raw.DNSServer,
+		Enabled:          raw.Enabled,
+		Description:      raw.Description,
+		Entry:            raw.Entry,
+		Tunnels:          raw.Tunnels,
+		Guard:            raw.Guard,
+		Name:             raw.Name,
+		Domains:          raw.Domains,
+		Hosts:            raw.Hosts,
+		CIDRs:            raw.CIDRs,
+		AllowedTunnels:   raw.AllowedTunnels,
+		Address:          raw.Address,
+		Port:             raw.Port,
+		ResolverType:     raw.ResolverType,
+		TLSServerName:    raw.TLSServerName,
+		RouteExcludeCIDR: raw.RouteExcludeCIDR,
+		Strategy:         raw.Strategy,
+		MTU:              raw.MTU,
+		Stack:            raw.Stack,
+		FallbackAddress:  raw.FallbackAddress,
+		ProcessNames:     raw.ProcessNames,
+		Ops:              raw.Ops,
 	}
 	return nil
 }
@@ -1271,21 +1358,32 @@ func (a *App) runConfigPreview(args []string) int {
 	if err != nil {
 		return a.emitRefusal(*asJSON, resolvedPath, err)
 	}
+	directDNS := cfg.DirectResolver()
+	proxyDNS := cfg.ProxyResolver()
+	tunExcludes := effectiveStaticRouteExcludes(cfg)
 	payload := map[string]any{
-		"config_path":              resolvedPath,
-		"active_tunnels":           tunnels,
-		"compiled_guard_dns":       bundle.GuardBlockDNSRules,
-		"compiled_guard_route":     bundle.GuardBlockRouteRules,
-		"compiled_guard_exc_dns":   bundle.GuardProxyDNSRules,
-		"compiled_guard_exc_route": bundle.GuardProxyRouteRules,
-		"compiled_dns_rules":       bundle.RoutingDNSRules,
-		"compiled_route_rules":     bundle.RoutingRouteRules,
-		"rules":                    bundle.Preview,
+		"config_path":               resolvedPath,
+		"active_tunnels":            tunnels,
+		"dns_direct":                directDNS,
+		"dns_proxy":                 proxyDNS,
+		"dns_strategy":              cfg.DNSStrategy(),
+		"tun_mtu":                   cfg.TunMTU(),
+		"tun_route_exclude_address": tunExcludes,
+		"compiled_guard_dns":        bundle.GuardBlockDNSRules,
+		"compiled_guard_route":      bundle.GuardBlockRouteRules,
+		"compiled_guard_exc_dns":    bundle.GuardProxyDNSRules,
+		"compiled_guard_exc_route":  bundle.GuardProxyRouteRules,
+		"compiled_dns_rules":        bundle.RoutingDNSRules,
+		"compiled_route_rules":      bundle.RoutingRouteRules,
+		"rules":                     bundle.Preview,
 	}
 	if *asJSON {
 		return writeConfigJSON(a.stdout, payload)
 	}
 	fmt.Fprintf(a.stdout, "preview (%s) active_tunnels=[%s]\n", resolvedPath, joinOrNone(tunnels))
+	fmt.Fprintf(a.stdout, "  dns-direct: %s %s:%d (tun exclude: %s)\n", directDNS.Type, directDNS.Address, directDNS.Port, directDNS.RouteExcludeCIDR)
+	fmt.Fprintf(a.stdout, "  dns-proxy:  %s:%d (type=%s, strategy=%s)\n", proxyDNS.Address, proxyDNS.Port, defaultIfEmpty(proxyDNS.Type, "auto"), defaultIfEmpty(cfg.DNSStrategy(), "auto"))
+	fmt.Fprintf(a.stdout, "  tun:        mtu=%d route_exclude_address=[%s]\n", cfg.TunMTU(), joinOrNone(tunExcludes))
 	if len(bundle.Preview) == 0 {
 		fmt.Fprintln(a.stdout, "  (no DSL routing or guard rules configured)")
 		return 0
@@ -1354,14 +1452,22 @@ func acquireConfigMutationLock(configPath string) (func(), error) {
 }
 
 type mutatedSections struct {
-	catalog    bool
-	rules      bool
-	failClosed bool
+	catalog         bool
+	rules           bool
+	directProcesses bool
+	failClosed      bool
+	dnsDirect       bool
+	dnsProxy        bool
+	dnsStrategy     bool
+	tunMTU          bool
+	tunStack        bool
+	tunFallback     bool
+	tunExcludes     bool
 }
 
-// patchConfigRawJSON surgically updates only the mutated sections (catalog,
-// routing.rules, fail_closed.rules/services) inside the original JSON document,
-// preserving untouched keys, explicit empty slices ([]), and unknown fields verbatim.
+// patchConfigRawJSON surgically updates only the mutated sections inside the
+// original JSON document, preserving untouched keys, explicit empty slices ([]),
+// and unknown fields verbatim.
 func patchConfigRawJSON(rawBytes []byte, candidate config.ProjectConfig, dirty mutatedSections) ([]byte, error) {
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(rawBytes, &root); err != nil {
@@ -1381,21 +1487,34 @@ func patchConfigRawJSON(rawBytes []byte, candidate config.ProjectConfig, dirty m
 			root["catalog"] = b
 		}
 	}
-	if dirty.rules {
+	if dirty.rules || dirty.directProcesses {
 		routingObj := map[string]json.RawMessage{}
 		if existing, ok := root["routing"]; ok && len(bytes.TrimSpace(existing)) > 0 && !bytes.Equal(bytes.TrimSpace(existing), []byte("null")) {
 			if err := json.Unmarshal(existing, &routingObj); err != nil {
 				return nil, err
 			}
 		}
-		if len(candidate.Routing.Rules) == 0 {
-			delete(routingObj, "rules")
-		} else {
-			b, err := json.Marshal(candidate.Routing.Rules)
-			if err != nil {
-				return nil, err
+		if dirty.rules {
+			if len(candidate.Routing.Rules) == 0 {
+				delete(routingObj, "rules")
+			} else {
+				b, err := json.Marshal(candidate.Routing.Rules)
+				if err != nil {
+					return nil, err
+				}
+				routingObj["rules"] = b
 			}
-			routingObj["rules"] = b
+		}
+		if dirty.directProcesses {
+			if len(candidate.Routing.DirectProcessNames) == 0 {
+				delete(routingObj, "direct_process_names")
+			} else {
+				b, err := json.Marshal(candidate.Routing.DirectProcessNames)
+				if err != nil {
+					return nil, err
+				}
+				routingObj["direct_process_names"] = b
+			}
 		}
 		if len(routingObj) == 0 {
 			delete(root, "routing")
@@ -1405,6 +1524,134 @@ func patchConfigRawJSON(rawBytes []byte, candidate config.ProjectConfig, dirty m
 				return nil, err
 			}
 			root["routing"] = b
+		}
+	}
+	if dirty.dnsDirect || dirty.dnsProxy || dirty.dnsStrategy {
+		dnsObj := map[string]json.RawMessage{}
+		if existing, ok := root["dns"]; ok && len(bytes.TrimSpace(existing)) > 0 && !bytes.Equal(bytes.TrimSpace(existing), []byte("null")) {
+			if err := json.Unmarshal(existing, &dnsObj); err != nil {
+				return nil, err
+			}
+		}
+		if dirty.dnsDirect {
+			dr := candidate.DNS.DirectResolver
+			if dr.Type == "" && dr.Address == "" && dr.Port == 0 && dr.RouteExcludeCIDR == "" {
+				delete(dnsObj, "direct_resolver")
+			} else {
+				b, err := json.Marshal(dr)
+				if err != nil {
+					return nil, err
+				}
+				dnsObj["direct_resolver"] = b
+			}
+		}
+		if dirty.dnsProxy {
+			pr := candidate.DNS.ProxyResolver
+			if pr.Type == "" && pr.Address == "" && pr.Port == 0 && pr.TLSServerName == "" {
+				delete(dnsObj, "proxy_resolver")
+			} else {
+				b, err := json.Marshal(pr)
+				if err != nil {
+					return nil, err
+				}
+				dnsObj["proxy_resolver"] = b
+			}
+		}
+		if dirty.dnsStrategy {
+			if strings.TrimSpace(candidate.DNS.Strategy) == "" {
+				delete(dnsObj, "strategy")
+			} else {
+				b, err := json.Marshal(candidate.DNS.Strategy)
+				if err != nil {
+					return nil, err
+				}
+				dnsObj["strategy"] = b
+			}
+		}
+		if len(dnsObj) == 0 {
+			delete(root, "dns")
+		} else {
+			b, err := json.Marshal(dnsObj)
+			if err != nil {
+				return nil, err
+			}
+			root["dns"] = b
+		}
+	}
+	if dirty.tunMTU || dirty.tunStack || dirty.tunFallback || dirty.tunExcludes {
+		netObj := map[string]json.RawMessage{}
+		if existing, ok := root["network"]; ok && len(bytes.TrimSpace(existing)) > 0 && !bytes.Equal(bytes.TrimSpace(existing), []byte("null")) {
+			if err := json.Unmarshal(existing, &netObj); err != nil {
+				return nil, err
+			}
+		}
+		tunObj := map[string]json.RawMessage{}
+		if existing, ok := netObj["tun"]; ok && len(bytes.TrimSpace(existing)) > 0 && !bytes.Equal(bytes.TrimSpace(existing), []byte("null")) {
+			if err := json.Unmarshal(existing, &tunObj); err != nil {
+				return nil, err
+			}
+		}
+		if dirty.tunMTU {
+			if candidate.Network.TUN.MTU == 0 {
+				delete(tunObj, "mtu")
+			} else {
+				b, err := json.Marshal(candidate.Network.TUN.MTU)
+				if err != nil {
+					return nil, err
+				}
+				tunObj["mtu"] = b
+			}
+		}
+		if dirty.tunStack {
+			if strings.TrimSpace(candidate.Network.TUN.Stack) == "" {
+				delete(tunObj, "stack")
+			} else {
+				b, err := json.Marshal(candidate.Network.TUN.Stack)
+				if err != nil {
+					return nil, err
+				}
+				tunObj["stack"] = b
+			}
+		}
+		if dirty.tunFallback {
+			if strings.TrimSpace(candidate.Network.TUN.FallbackAddress) == "" {
+				delete(tunObj, "fallback_address")
+			} else {
+				b, err := json.Marshal(candidate.Network.TUN.FallbackAddress)
+				if err != nil {
+					return nil, err
+				}
+				tunObj["fallback_address"] = b
+			}
+		}
+		if dirty.tunExcludes {
+			if len(candidate.Network.TUN.RouteExcludeAddress) == 0 {
+				delete(tunObj, "route_exclude_address")
+			} else {
+				b, err := json.Marshal(candidate.Network.TUN.RouteExcludeAddress)
+				if err != nil {
+					return nil, err
+				}
+				tunObj["route_exclude_address"] = b
+			}
+		}
+		if len(tunObj) == 0 {
+			delete(netObj, "tun")
+		} else {
+			b, err := json.Marshal(tunObj)
+			if err != nil {
+				return nil, err
+			}
+			netObj["tun"] = b
+		}
+		if len(netObj) == 0 {
+			delete(root, "network")
+		} else {
+			b, err := json.Marshal(netObj)
+			if err != nil {
+				return nil, err
+			}
+			root["network"] = b
 		}
 	}
 	if dirty.failClosed {
@@ -1773,6 +2020,163 @@ func applySingleMutationOp(cfg *config.ProjectConfig, op mutateOpWire, dirty *mu
 		dirty.failClosed = true
 		return fmt.Sprintf("guards.delete(%s)", name), nil
 
+	case "dns.direct.set":
+		changed := false
+		if op.Address != nil {
+			cfg.DNS.DirectResolver.Address = strings.TrimSpace(*op.Address)
+			changed = true
+		}
+		if op.Port != nil {
+			cfg.DNS.DirectResolver.Port = *op.Port
+			changed = true
+		}
+		if op.ResolverType != nil {
+			cfg.DNS.DirectResolver.Type = strings.ToLower(strings.TrimSpace(*op.ResolverType))
+			changed = true
+		}
+		if op.RouteExcludeCIDR != nil {
+			cfg.DNS.DirectResolver.RouteExcludeCIDR = strings.TrimSpace(*op.RouteExcludeCIDR)
+			changed = true
+		}
+		if !changed {
+			return "", dsl.NewRefusal(dsl.RefusalInvalidDSL, "dns.direct.set requires at least one of address, port, type, or route_exclude_cidr")
+		}
+		dirty.dnsDirect = true
+		return "dns.direct.set", nil
+
+	case "dns.proxy.set":
+		changed := false
+		prevType := strings.ToLower(strings.TrimSpace(cfg.DNS.ProxyResolver.Type))
+		prevAddr := strings.TrimSpace(cfg.DNS.ProxyResolver.Address)
+		if op.ResolverType != nil {
+			v := strings.ToLower(strings.TrimSpace(*op.ResolverType))
+			if v == "auto" {
+				v = ""
+			}
+			prevPlain := prevType == "tcp" || prevType == "udp"
+			newPlain := v == "tcp" || v == "udp"
+			if op.Port == nil && prevPlain != newPlain {
+				if (newPlain && cfg.DNS.ProxyResolver.Port == config.DefaultProxyDNSTLSPort) || (!newPlain && cfg.DNS.ProxyResolver.Port == config.DefaultProxyDNSPlainPort) {
+					cfg.DNS.ProxyResolver.Port = 0
+				}
+			}
+			cfg.DNS.ProxyResolver.Type = v
+			changed = true
+		}
+		if op.Address != nil {
+			v := strings.TrimSpace(*op.Address)
+			if op.TLSServerName == nil && v != prevAddr && cfg.DNS.ProxyResolver.TLSServerName == config.DefaultProxyDNSTLSServerName {
+				cfg.DNS.ProxyResolver.TLSServerName = ""
+			}
+			cfg.DNS.ProxyResolver.Address = v
+			changed = true
+		}
+		if op.Port != nil {
+			cfg.DNS.ProxyResolver.Port = *op.Port
+			changed = true
+		}
+		if op.TLSServerName != nil {
+			cfg.DNS.ProxyResolver.TLSServerName = strings.TrimSpace(*op.TLSServerName)
+			changed = true
+		}
+		if !changed {
+			return "", dsl.NewRefusal(dsl.RefusalInvalidDSL, "dns.proxy.set requires at least one of address, port, type, or tls_server_name")
+		}
+		dirty.dnsProxy = true
+		return "dns.proxy.set", nil
+
+	case "dns.strategy.set":
+		if op.Strategy == nil {
+			return "", dsl.NewRefusal(dsl.RefusalInvalidDSL, "dns.strategy.set requires strategy field")
+		}
+		v := strings.ToLower(strings.TrimSpace(*op.Strategy))
+		if v == "auto" {
+			v = ""
+		}
+		cfg.DNS.Strategy = v
+		dirty.dnsStrategy = true
+		return fmt.Sprintf("dns.strategy.set(%s)", defaultIfEmpty(cfg.DNS.Strategy, "auto")), nil
+
+	case "tun.set":
+		changed := false
+		if op.MTU != nil {
+			cfg.Network.TUN.MTU = *op.MTU
+			dirty.tunMTU = true
+			changed = true
+		}
+		if op.Stack != nil {
+			v := strings.ToLower(strings.TrimSpace(*op.Stack))
+			if v == "auto" {
+				v = ""
+			}
+			cfg.Network.TUN.Stack = v
+			dirty.tunStack = true
+			changed = true
+		}
+		if op.FallbackAddress != nil {
+			cfg.Network.TUN.FallbackAddress = strings.TrimSpace(*op.FallbackAddress)
+			dirty.tunFallback = true
+			changed = true
+		}
+		if !changed {
+			return "", dsl.NewRefusal(dsl.RefusalInvalidDSL, "tun.set requires at least one of mtu, stack, or fallback_address")
+		}
+		return "tun.set", nil
+
+	case "tun.exclude.add":
+		cidrs, err := normalizeCIDRListForMutation(op.CIDRs)
+		if err != nil {
+			return "", err
+		}
+		existingNorm := make(map[string]struct{}, len(cfg.Network.TUN.RouteExcludeAddress))
+		for _, existing := range cfg.Network.TUN.RouteExcludeAddress {
+			trimmed := strings.TrimSpace(existing)
+			if pfx, perr := netip.ParsePrefix(trimmed); perr == nil {
+				trimmed = pfx.Masked().String()
+			}
+			if trimmed != "" {
+				existingNorm[trimmed] = struct{}{}
+			}
+		}
+		for _, cidr := range cidrs {
+			if _, ok := existingNorm[cidr]; !ok {
+				cfg.Network.TUN.RouteExcludeAddress = append(cfg.Network.TUN.RouteExcludeAddress, cidr)
+				existingNorm[cidr] = struct{}{}
+			}
+		}
+		dirty.tunExcludes = true
+		return fmt.Sprintf("tun.exclude.add(%s)", strings.Join(cidrs, ",")), nil
+
+	case "tun.exclude.remove":
+		cidrs, err := normalizeCIDRListForMutation(op.CIDRs)
+		if err != nil {
+			return "", err
+		}
+		var removedCIDRs []string
+		cfg.Network.TUN.RouteExcludeAddress = slices.DeleteFunc(cfg.Network.TUN.RouteExcludeAddress, func(existing string) bool {
+			trimmed := strings.TrimSpace(existing)
+			if pfx, perr := netip.ParsePrefix(trimmed); perr == nil {
+				trimmed = pfx.Masked().String()
+			}
+			if slices.Contains(cidrs, trimmed) {
+				if !slices.Contains(removedCIDRs, trimmed) {
+					removedCIDRs = append(removedCIDRs, trimmed)
+				}
+				return true
+			}
+			return false
+		})
+		if len(removedCIDRs) == 0 {
+			return "", dsl.NewRefusal(dsl.RefusalInvalidDSL, fmt.Sprintf("none of %v found in network.tun.route_exclude_address", cidrs))
+		}
+		dirty.tunExcludes = true
+		return fmt.Sprintf("tun.exclude.remove(%s)", strings.Join(removedCIDRs, ",")), nil
+
+	case "routing.processes.set":
+		cfg.Routing.DirectProcessNames = append([]string(nil), op.ProcessNames...)
+		dirty.directProcesses = true
+		return fmt.Sprintf("routing.processes.set(%d)", len(cfg.Routing.DirectProcessNames)), nil
+
 	default:
 		return "", dsl.NewRefusal(dsl.RefusalInvalidDSL, fmt.Sprintf("unknown mutation op %q", op.Op))
 	}
@@ -1796,6 +2200,9 @@ func verifySingBoxRenderConformance(cfg config.ProjectConfig) error {
 	}
 
 	renderAndCheck := func(targetCfg config.ProjectConfig, active []string) error {
+		if targetCfg.EngineType() == config.EngineOpenConnect || targetCfg.SourceMode() == config.SourceModeOpenConnect {
+			return nil
+		}
 		if err := singbox.ValidateSingBoxDSLCompilation(targetCfg, active); err != nil {
 			return err
 		}
@@ -1803,13 +2210,38 @@ func verifySingBoxRenderConformance(cfg config.ProjectConfig) error {
 		synth.Catalog = targetCfg.Catalog
 		synth.Routing = targetCfg.Routing
 		synth.FailClosed = targetCfg.FailClosed
-		rendered, err := singbox.RenderWithOptions(synth, dummyProfile, singbox.RenderOptions{
-			TunnelIdent: active,
-		})
+		synth.Engine = targetCfg.Engine
+		synth.DNS = targetCfg.DNS
+		synth.Network = targetCfg.Network
+		if strings.TrimSpace(synth.Network.Mode) == "" {
+			synth.Network.Mode = config.RenderModeTun
+		}
+		if strings.TrimSpace(synth.Network.TUN.InterfaceName) == "" {
+			synth.Network.TUN.InterfaceName = config.Default().Network.TUN.InterfaceName
+		}
+		if len(synth.Network.TUN.Addresses) == 0 {
+			synth.Network.TUN.Addresses = config.Default().Network.TUN.Addresses
+		}
+		opts := singbox.RenderOptions{TunnelIdent: active}
+		var (
+			rendered []byte
+			err      error
+		)
+		switch targetCfg.EngineType() {
+		case config.EngineAWG:
+			rendered, err = singbox.RenderAWGFrontendWithOptions(synth, dummyProfile, opts)
+		case config.EngineXray:
+			rendered, err = singbox.RenderXrayFrontendWithOptions(synth, dummyProfile, opts)
+		default:
+			rendered, err = singbox.RenderWithOptions(synth, dummyProfile, opts)
+		}
 		if err != nil {
 			return err
 		}
-		return vpncore.ValidateSingBoxConfig(rendered)
+		if err := vpncore.ValidateSingBoxConfig(rendered); err != nil {
+			return err
+		}
+		return singbox.ValidateDirectDNSContract(rendered, synth.DirectResolver())
 	}
 
 	if len(cfg.Servers) == 0 {
@@ -1840,6 +2272,22 @@ func verifySingBoxRenderConformance(cfg config.ProjectConfig) error {
 		for _, active := range tunnelSets {
 			if err := renderAndCheck(eff, active); err != nil {
 				return err
+			}
+		}
+		profileNames := make([]string, 0, len(srv.Profiles))
+		for p := range srv.Profiles {
+			profileNames = append(profileNames, p)
+		}
+		sort.Strings(profileNames)
+		for _, profName := range profileNames {
+			effProf, _, err := cfg.Effective(config.SelectionOptions{Server: srvName, Profile: profName})
+			if err != nil {
+				return err
+			}
+			for _, active := range tunnelSets {
+				if err := renderAndCheck(effProf, active); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -1973,6 +2421,18 @@ func redactedConfigView(configPath string, cfg config.ProjectConfig) map[string]
 		if srv.Routing != nil {
 			entry["routing"] = srv.Routing
 		}
+		if srv.DNS != nil {
+			entry["dns"] = srv.DNS
+		}
+		profileDNS := map[string]*config.DNSConfig{}
+		for pName, prof := range srv.Profiles {
+			if prof.DNS != nil {
+				profileDNS[pName] = prof.DNS
+			}
+		}
+		if len(profileDNS) > 0 {
+			entry["profile_dns"] = profileDNS
+		}
 		servers[name] = entry
 	}
 	return map[string]any{
@@ -2024,4 +2484,11 @@ func joinOrNone(values []string) string {
 		return "(none)"
 	}
 	return strings.Join(values, ", ")
+}
+
+func defaultIfEmpty(value, fallback string) string {
+	if strings.TrimSpace(value) == "" {
+		return fallback
+	}
+	return strings.TrimSpace(value)
 }

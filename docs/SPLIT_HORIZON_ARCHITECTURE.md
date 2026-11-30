@@ -1,0 +1,392 @@
+# Split-Horizon Dual-Tunnel & Loop-Free DNS Architecture
+
+This document specifies the routing, split-horizon DNS, anti-bot geo-consistency, fail-closed enforcement, and declarative configuration architecture used by TunWave (`tun-wave` / `tun-wave-configurator`).
+
+All examples use synthetic RFC 2606 domains (`*.example`), RFC 5737 TEST-NET prefixes (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), RFC 1918 / RFC 2544 local prefixes, and public DNS resolvers.
+
+---
+
+## 1. Problem Statement & System Invariants
+
+Modern workstation networking frequently requires two VPN planes to coexist simultaneously on macOS without leaking traffic, breaking local/regional services, or triggering anti-bot defenses:
+
+1. **Primary Egress Tunnel (`sing-box` TUN):** Captures general internet traffic over an encrypted proxy or WireGuard-family transport (`vless`, `xray` sidecar, or `amnezia-awg` sidecar) so global services see a consistent egress geography.
+2. **Corporate Overlay Tunnel (split-include, e.g. OpenConnect):** Provides reachability to internal enterprise networks (`corp.example`, private RFC 1918 ranges) via a separate `utun` interface and internal DNS resolver.
+3. **Regional Direct Bypass:** Routes regional latency-sensitive or geo-restricted destinations (such as local banking portals or domestic CDNs) directly over the physical interface (`en0`) so they see the host's native IP and matching regional DNS answers.
+
+TunWave enforces five non-negotiable architectural invariants:
+
+| Invariant | Guarantee | Enforcement Point |
+| --- | --- | --- |
+| **Loop-Free Direct DNS** | `dns-direct` never queries the macOS system resolver (`type: "local"` is strictly refused). It always uses an explicit IP-literal UDP or TCP resolver routed via `direct` whose IP is covered by `tun.route_exclude_address` and never covers `dns.proxy_resolver.address`. | `config.validateDirectDNSAndTUN()`, `config.ValidateDirectResolver()`, `singbox.RenderWithOptions()`, `singbox.ValidateDirectDNSContract()` |
+| **Geo-Consistent DNS & Egress** | Every domain routed `direct` resolves via `dns-direct`; every domain routed `proxy` resolves via `dns-proxy`; every overlay domain resolves via `dns-overlay`. No split DNS/data-plane mismatch. | Dual compiler (`dsl` -> `dns.rules` + `route.rules`), Kleene 3-valued DNS projection |
+| **Fail-Closed Service Guards** | Guarded services (via `fail_closed.services` / `fail_closed.rules`) are blocked at both the macOS PF layer (when the tunnel drops) and inside `sing-box` (when an active tunnel is outside `allowed_tunnels` or a `when` guard rejects it). | `vpn-core` PF anchor watchdog + `singbox` `guard-block` reject rules |
+| **Zero Kernel/TUN Feedback Loops** | Upstream proxy server IPs, direct DNS server IP, overlay DNS/CIDRs, explicit `routing.routes`, and sidecar processes (`openconnect`, `xray`, `tun-wave`/`vless-tun` AWG proxy, `routing.direct_process_names`) never re-enter the egress TUN. | Kernel `tun.route_exclude_address` + userspace `process_name` / `upstream-direct` rules |
+| **Reference-Free Single Source of Truth (SSOT)** | Both `tun-wave` and `tun-wave-configurator` read and atomically mutate the same `config.json` with strict schema/DSL validation and `sing-box` render conformance before touching disk. | `config.ResolveLoadPath()`, `executeConfigMutation()` atomic pipeline |
+
+---
+
+## 2. Layered Multi-Tunnel Topology
+
+On macOS, `tun-wave` separates unprivileged configuration/rendering from privileged kernel operations (`vpn-core` daemon).
+
+```mermaid
+flowchart TB
+    App["Host Applications & CLI Tools"]
+
+    subgraph Kernel["macOS Kernel Network Stack"]
+        RT["BSD Routing Table<br/>(TUN default + route_exclude_address)"]
+        PF["PF Anchor Watchdog<br/>(fail-closed kill-switch table)"]
+        NIC["Physical NIC (en0)<br/>ISP Gateway"]
+        OvTUN["Overlay TUN (utunM)<br/>OpenConnect Split-Include"]
+        EgTUN["Egress TUN (utunN)<br/>sing-box TUN Inbound"]
+    end
+
+    subgraph Userspace["TunWave Runtime Plane"]
+        SB["sing-box TUN Frontend<br/>sniff + hijack-dns + DNS/Route Rules"]
+        Sidecar["Optional Loopback Sidecar<br/>127.0.0.1 SOCKS5 (xray / amnezia-awg)"]
+        Helper["vpn-core Privileged Helper<br/>PF Anchor + DNS Handoff + Session Guard"]
+    end
+
+    subgraph Planes["Upstream Destinations"]
+        DirectNet["Regional / Direct Internet<br/>& dns-direct (UDP/TCP IP literal)"]
+        CorpNet["Corporate Intranet<br/>& dns-overlay (bind_interface utunM)"]
+        ProxyNet["Remote Egress Node<br/>& dns-proxy (DoT / TCP:53)"]
+    end
+
+    App --> RT
+    RT -->|"Excluded CIDRs:<br/>direct DNS IP, upstream IP,<br/>routing.routes, tun excludes"| PF
+    RT -->|"Overlay CIDRs"| OvTUN
+    RT -->|"Default traffic"| EgTUN
+
+    EgTUN --> SB
+    SB -->|"outbound: direct<br/>(dns-direct)"| PF
+    SB -->|"outbound: direct<br/>(dns-overlay)"| OvTUN
+    SB -->|"outbound: proxy<br/>(dns-proxy)"| Sidecar
+    SB -->|"direct VLESS outbound"| PF
+    Sidecar -->|"process_name: direct"| PF
+
+    PF -->|"Allowed"| NIC
+    PF -.->|"Blocked when tunnel down<br/>(fail-closed table)" .-> Drop["RST / No Route"]
+
+    NIC --> DirectNet
+    NIC -->|"Encrypted Tunnel Transport"| ProxyNet
+    OvTUN --> CorpNet
+    Helper -.->|"Manages"| PF
+    Helper -.->|"Manages DNS Handoff"| EgTUN
+```
+
+### Packet & Control Plane Summary
+
+```text
++-----------------------------------------------------------------------------+
+|  Single Source of Truth: ~/.config/tun-wave/config.json (mode 0600)         |
+|  Edited via `tun-wave config ...` / `tun-wave-configurator ...`             |
++------------------------------------+----------------------------------------+
+                                     | compile & render
+                                     v
++-----------------------------------------------------------------------------+
+|  sing-box TUN Frontend (utunN, default MTU 1400)                            |
+|  - Inbound: tun (auto_route=true, strict_route=true, route_exclude_address) |
+|  - Protocol sniff -> hijack-dns (port 53)                                   |
+|  - DNS Planes: dns-overlay | dns-direct (UDP/TCP IP) | dns-proxy (TLS/TCP)  |
+|  - Route Outbounds: direct (domain_resolver: dns-direct) | proxy | reject   |
++---------------------+-----------------------------+-------------------------+
+                      |                             |
+        direct egress |                             | proxy detour (VLESS or
+        (en0 / utunM) |                             | loopback SOCKS5 sidecar)
+                      v                             v
+         Direct / Overlay Networks            Remote Egress Node
+```
+
+---
+
+## 3. Split-Horizon DNS & The Loop-Free Direct-DNS Invariant
+
+### 3.1 Why `type: "local"` Breaks macOS TUN Setups
+
+When `tun-wave` starts a TUN session on macOS, `vpn-core` performs a DNS handoff via `networksetup` (with `scutil` fallback) pointing the active macOS network service's DNS server at `dns.proxy_resolver.address` (default `1.1.1.1`)—a non-excluded IP routed through the TUN so `sing-box` intercepts port 53 via `hijack-dns`.
+
+If `sing-box`'s `dns-direct` server is configured as `"type": "local"`, it delegates resolution back to the macOS system resolver, creating an infinite recursion loop:
+
+```text
+App DNS query -> macOS system resolver (1.1.1.1) -> TUN (hijack-dns) -> sing-box dns-direct
+                                                                               |
+                   <--- LOOP: re-enters TUN hijack-dns <--- macOS resolver ----+
+```
+
+Additionally, when a corporate overlay tunnel (`OpenConnect`) is active, macOS's system resolver may forward queries to an internal resolver that either drops or split-horizon rewrites public regional domains, breaking `direct` outbound bootstrapping.
+
+### 3.2 The Loop-Free & Anti-Leak Contract
+
+TunWave eliminates both DNS recursion loops and silent DNS handoff leaks by enforcing a strict contract on `dns.direct_resolver` and `dns.proxy_resolver` (configurable in `config.json` and via `tun-wave config dns direct|proxy set`):
+
+1. **Explicit Transport (`udp` or `tcp`):** `dns.direct_resolver.type` defaults to `"udp"` and only permits `"udp"` or `"tcp"`. Setting `"local"` is unconditionally rejected with `refusal_invalid_dsl` (both in config validation and defensively inside `singbox.RenderWithOptions()`).
+2. **IP Literal Address:** `dns.direct_resolver.address` defaults to `"77.88.8.8"` (port `53`) and MUST be a valid IPv4 or IPv6 literal—never a hostname, loopback (`127.0.0.0/8`, `::1`), unspecified (`0.0.0.0`, `::`), or multicast address—so `dns-direct` requires zero bootstrap DNS. `dns.proxy_resolver.address` must likewise be a valid non-loopback/non-unspecified/non-multicast IP literal.
+3. **Direct Outbound Detour:** `dns-direct` always dials through `"detour": "direct"`, and the `"direct"` outbound sets `"domain_resolver": "dns-direct"`.
+4. **Mandatory Kernel TUN Exclusion:** `dns.direct_resolver.route_exclude_cidr` automatically derives `<address>/32` (for IPv4, default `77.88.8.8/32`) or `<address>/128` (for IPv6) unless an explicit broader CIDR is configured. Validation guarantees:
+   - `route_exclude_cidr` is a valid CIDR with prefix length `> 0` (never `/0`), and
+   - `route_exclude_cidr` contains `dns.direct_resolver.address`.
+   - The renderer always inserts `directResolver.RouteExcludeCIDR` into `inbounds[tun].route_exclude_address`.
+5. **Non-Excluded Proxy DNS Handoff IP:** Neither `dns.direct_resolver.route_exclude_cidr`, `network.tun.route_exclude_address`, nor `routing.routes` may contain `dns.proxy_resolver.address`. Excluding the DNS handoff IP from the TUN would let macOS system DNS queries leave directly over `en0`, silently disabling `hijack-dns` and split-horizon DNS.
+
+Because the resolver's IP is excluded in the macOS kernel routing table, packets from `sing-box`'s `direct` outbound to `dns-direct` exit directly through `en0` and can never re-enter `utunN`.
+
+### 3.3 Three-Plane Split-Horizon DNS
+
+| DNS Server Tag | Purpose | Transport & Detour | Activated When |
+| --- | --- | --- | --- |
+| `dns-overlay` | Corporate internal zones (`corp.example`, private reverse zones) | `udp:53`, `bind_interface: <utunM>` (or `detour: direct`) | Active overlay tunnel detected (`RenderOptions.OverlayDNS`) |
+| `dns-direct` | Regional bypasses, DSL `action: "direct"` rules, overlay bypass domains, and `direct` outbound hostname bootstrapping | `dns.direct_resolver.type` (`udp`/`tcp`) to IP literal `address:port`, `detour: direct` | Always rendered |
+| `dns-proxy` | Default resolver for all proxied traffic, `bypass_excludes`, and guarded services | `dns.proxy_resolver`: defaults to DoT (`tls`, `1.1.1.1:853`, SNI `cloudflare-dns.com`) for VLESS/Xray; defaults to in-tunnel `tcp:53` (remapping `1.1.1.1`/`8.8.8.8` -> `8.8.4.4`) for AmneziaWG unless `dns.proxy_resolver.type` is explicitly set | Always rendered |
+
+### 3.4 In-Tunnel Proxy DNS & Strategy Controls
+
+- **AmneziaWG / UDP-Restricted Egress:** Some WireGuard-family egress hops intercept or blackhole external DoT (`853`) or `1.1.1.1`/`8.8.8.8` traffic inside the tunnel. When `dns.proxy_resolver.type` is left unset (`auto`), the AWG renderer automatically uses plain `tcp:53` over the encrypted SOCKS5 tunnel (`detour: "proxy"`) and defaults `dns.strategy` to `"ipv4_only"`. Operators can override both explicitly via `dns.proxy_resolver.type` (`tls` | `tcp` | `udp`), `dns.proxy_resolver.port`, and `dns.strategy` (`prefer_ipv4` | `ipv4_only` | `ipv6_only` | `prefer_ipv6`).
+- **Scoped Overrides:** `dns` settings can be set globally at root `dns` and overridden per `servers.<name>.dns` or `servers.<name>.profiles.<profile>.dns`, merged hierarchically in `ProjectConfig.Effective()`.
+
+---
+
+## 4. Kernel Routing vs Userspace `sing-box` Precedence Matrix
+
+Packet steering happens across two distinct tiers: the **OS kernel routing table** (coarse L3 prefix bypass before packets reach `sing-box`) and the **userspace `sing-box` rule engine** (fine-grained DNS, SNI/sniffed domain, process, and CIDR evaluation).
+
+### 4.1 Tier 1: Kernel TUN Exclusion (`inbounds[tun].route_exclude_address`)
+
+`sing-box`'s TUN inbound installs OS routes excluding the deduplicated union of five sources:
+
+1. **Upstream Proxy Endpoints:** IP-literal host addresses of the active proxy/AWG server (`/32` or `/128`) so tunnel ciphertext never loops back into the TUN.
+2. **Direct Static Routes (`routing.routes`):** Explicitly configured direct CIDR ranges.
+3. **Explicit TUN Excludes (`network.tun.route_exclude_address`):** Operator-configured kernel-level exclusions (e.g. `192.0.2.0/24`, `198.51.100.0/24`; `/0` is refused).
+4. **Overlay Route Excludes (`OverlayDNS.RouteExcludes`):** Corporate VPN subnets and overlay nameservers owned by the split-include overlay `utunM`.
+5. **Direct DNS Exclude (`dns.direct_resolver.route_exclude_cidr`):** Always included so `dns-direct` exits directly via `en0`.
+
+**TUN Address Collision Avoidance:** If any excluded prefix (for instance a corporate `172.16.0.0/12` route) overlaps the configured TUN IPv4 address (default `172.19.0.1/30`), `avoidExcludedTunAddresses()` automatically relocates the TUN IPv4 address to `network.tun.fallback_address` (default RFC 2544 `198.18.0.1/30`) so the TUN interface never collides with an excluded subnet.
+
+### 4.2 Tier 2: Userspace `sing-box` Precedence Matrix
+
+For all packets that enter the TUN (and DNS queries captured by `hijack-dns`), rules are evaluated strictly top-to-bottom—first match wins:
+
+| Priority | Category | `dns.rules` Behavior | `route.rules` Behavior | Notes |
+| --- | --- | --- | --- | --- |
+| **1** | **Process Bypass** | N/A | `process_name` -> `direct` | Sidecar processes (`xray`, `tun-wave`/`vless-tun` for AWG), `openconnect` (in TUN mode), and `routing.direct_process_names` |
+| **2** | **Protocol Sniff & DNS Hijack** | N/A | `action: sniff` (if enabled), `protocol: dns` -> `hijack-dns` | Extracts TLS SNI / HTTP Host before domain matching |
+| **3** | **Private IP Direct** | N/A | `ip_is_private: true` -> `direct` | Keeps RFC 1918 / link-local / LAN destinations off the remote egress proxy |
+| **4** | **Upstream Endpoint Direct** | N/A | `rule_set: upstream-direct` -> `direct` | Defense-in-depth userspace mirror of upstream IP `/32` |
+| **5** | **Fail-Closed Guard Blocks** | `rule_set: guard-block` + DSL guard blocks -> `reject` | `rule_set: guard-block` + DSL guard blocks -> `reject` | Active when a guarded service's `allowed_tunnels` excludes the active tunnel |
+| **6** | **Proxy Exceptions & Allowed Guards** | `rule_set: proxy-exceptions` + DSL guard proxy -> `dns-proxy` | `rule_set: proxy-exceptions` + DSL guard proxy -> `proxy` | Ensures `routing.bypass_exclude_suffixes` and allowed guarded services are never hijacked by broad direct suffixes |
+| **7** | **Overlay Bypass & Overlay Zones** | `overlay.BypassDomains` -> `dns-direct`; `overlay.Domains` -> `dns-overlay` | `rule_set: overlay-direct` -> `direct` | Preserves corporate split-horizon resolution & direct handoff to `utunM` |
+| **8** | **Composite DSL Routing Rules (`routing.rules`)** | Kleene-projected DNS rules -> `dns-direct` / `dns-proxy` / `reject` | Native `sing-box` logical/leaf rules -> `direct` / `proxy` / `reject` | Ordered list; supports `satisfiesAll`, `satisfiesAny`, `not`, `labelPrefix`, `inTunnel`, `ref`, etc. |
+| **9** | **Legacy Suffix Bypasses (`routing.bypass_suffixes`)** | `rule_set: ru-direct` -> `dns-direct` | `rule_set: ru-direct` -> `direct` | 100% backward compatible with suffix lists |
+| **10** | **Direct Static Routes (`routing.routes`)** | N/A | `rule_set: direct-routes` -> `direct` | Userspace mirror of CIDR direct routes |
+| **11** | **Default Fallback** | `server: dns-proxy` | `route.final: proxy` | All remaining traffic exits through the encrypted egress tunnel |
+
+---
+
+## 5. Anti-Bot, TLS Fingerprint & Geo-Consistency Controls
+
+### 5.1 Preventing Geo/DNS Asymmetry
+
+Anti-bot WAFs and fraud engines correlate three signals per session:
+
+1. **Client Egress IP ASN & Country** (observed on the TCP/QUIC connection).
+2. **DNS Resolver Geo / EDNS Client Subnet** (observed when selecting CDN edge POPs).
+3. **TLS Handshake & Transport Fingerprint** (ClientHello JA3/JA4, ALPN, fragmentation, MTU clamping).
+
+When a service uses a multi-brand `.com` domain or CDN subdomain (for example `portal.regional-bank.example` or `static.regional-bank-cdn.example`) while only country-code TLDs are bypassed, naive suffix lists fail: either DNS resolves through `dns-proxy` while TCP connects `direct` (causing cross-region CDN mismatches), or both transit a foreign egress IP (triggering geo-blocks or account locks).
+
+### 5.2 Algebraic Composite Predicate DSL & Zero-Duplication Catalog
+
+TunWave's predicate DSL (`desktop/internal/vless/dsl`) solves this declaratively with exact parity between the Go evaluator and native `sing-box` logical rule compilation:
+
+- **Combinators:** `satisfiesAll(...)` / `all(...)`, `satisfiesAny(...)` / `any(...)`, `not(...)`.
+- **Domain/Host Predicates:** `hasSuffix` / `suffix`, `hasPrefix` / `prefix`, `labelPrefix` (matches any dot-separated hostname label starting with a prefix, compiled to `domain_regex: ["(^|\\.)(prefix1|prefix2)[^.]*"]`), `contains` / `keyword`, `equals` / `domain`, `matches` / `regex`.
+- **Network/Context Predicates:** `inCIDR` / `cidr`, `inTunnel("egress-us", "egress-eu")`.
+- **Shared Catalog References:** `ref("<id>")` expands reusable predicates defined in top-level `catalog` with strict acyclic DAG checking (`refusal_cycle_detected`) and missing-reference rejection (`refusal_unknown_ref`).
+
+Example composite rule targeting multi-label regional service domains without duplicating patterns across DNS and route sections:
+
+```json
+{
+  "catalog": {
+    "regional_finance_brands": {
+      "when": "satisfiesAny(labelPrefix(\"fin-\", \"bank-\", \"pay-\"), contains(\"regional-bank\", \"fin-static\"))",
+      "description": "Reusable label and keyword matcher for regional banking assets"
+    }
+  },
+  "routing": {
+    "rules": [
+      {
+        "id": "regional-finance-com",
+        "when": "satisfiesAll(hasSuffix(\".com\", \".example\"), ref(\"regional_finance_brands\"))",
+        "action": "direct",
+        "description": "Keep regional finance portals and static assets geo-consistent on direct egress + dns-direct"
+      }
+    ]
+  }
+}
+```
+
+### 5.3 Kleene 3-Valued DNS Projection
+
+Because DNS queries only know the requested hostname (not the resolved IP address), route predicates containing `inCIDR(...)` cannot evaluate their IP branch at DNS time. TunWave compiles `route.rules` and `dns.rules` through a **Kleene 3-valued logic** projection:
+
+- `inTunnel(...)` is resolved statically for the active tunnel identity (`True` or `False`).
+- `inCIDR(...)` evaluates to `Unknown` in the DNS projection:
+  - `satisfiesAll(hasSuffix(".example"), inCIDR("203.0.113.0/24"))` projects to `Unknown` (not emitted as an overly broad DNS rule).
+  - `satisfiesAny(hasSuffix(".example"), inCIDR("203.0.113.0/24"))` projects to `hasSuffix(".example")` (domain branch still holds unconditionally in DNS).
+  - `not(inCIDR(...))` remains `Unknown` and is safely omitted from `dns.rules` (leaving DNS resolution to downstream rules / `dns-proxy` while `route.rules` evaluates the full IP predicate).
+
+### 5.4 Dual-Layer Fail-Closed Kill-Switches
+
+For services sensitive to egress geography (for example `ai-service.example` that must only ever traverse `egress-us` or `egress-eu`), TunWave combines two complementary layers:
+
+1. **Kernel PF Anchor Layer (`vpn-core`):** Maintains a persistent PF table of resolved service IPs and configured CIDRs per non-tunnel interface (`en0`, USB Ethernet, etc.), audited every 5 seconds by a watchdog. If the egress tunnel crashes or is stopped, connections fail immediately with `connection refused` / `no route` instead of falling back to the ISP interface.
+2. **Userspace `sing-box` Guard Layer:** Evaluates `fail_closed.rules` (`allowed_tunnels` and optional `when` DSL predicate) at render time:
+   - If the active tunnel is **not** permitted, both `dns.rules` and `route.rules` emit high-priority `reject` rules (Priority 5).
+   - If the active tunnel **is** permitted, matching domains are elevated into `proxy-exceptions` / `guard-proxy` (Priority 6) so no downstream direct rule can accidentally bypass them.
+
+### 5.5 Transport & TLS Hygiene
+
+- **Configurable TUN MTU (`network.tun.mtu`, default `1400`):** Prevents outer-tunnel fragmentation and stalled TLS handshakes over WireGuard/VLESS encapsulations; validated within `576..65535`.
+- **Route Sniffing (`singbox.sniff`):** Enabled by default (`action: "sniff"`) so domain predicates match SNI/HTTP Host even when applications connect to cached IP literals.
+- **Outbound TLS Controls (`singbox.tls` & Profile uTLS):** Supports optional TLS ClientHello fragmentation, TLS record fragmentation, fallback delay, and TLS curve preferences via `singbox.tls`, combined with uTLS fingerprint selection from the subscription profile (`profile.Fingerprint`).
+
+---
+
+## 6. Declarative Single-Source-of-Truth Config & Agent Configurator Contract
+
+### 6.1 Canonical Path Resolution
+
+Both `tun-wave` and `tun-wave-configurator` (a symlink to the same binary that dispatches directly into the `config` subcommand tree) resolve the active configuration through one deterministic chain (`config.ResolveLoadPath`):
+
+1. Explicit `--config <path>` flag
+2. `TUN_WAVE_CONFIG` environment variable (legacy fallback: `VLESS_TUN_CONFIG`)
+3. Default `~/.config/tun-wave/config.json` (with legacy fallback to `~/.config/vless-tun/config.json` or repo-local `configs/local.json` when present)
+
+### 6.2 Declarative Config Schema (DNS, TUN, Routing, Catalog & Guards)
+
+```json
+{
+  "dns": {
+    "strategy": "prefer_ipv4",
+    "direct_resolver": {
+      "type": "udp",
+      "address": "77.88.8.8",
+      "port": 53,
+      "route_exclude_cidr": "77.88.8.8/32"
+    },
+    "proxy_resolver": {
+      "type": "tls",
+      "address": "1.1.1.1",
+      "port": 853,
+      "tls_server_name": "cloudflare-dns.com"
+    }
+  },
+  "network": {
+    "mode": "tun",
+    "tun": {
+      "interface_name": "utun233",
+      "addresses": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+      "mtu": 1400,
+      "stack": "mixed",
+      "fallback_address": "198.18.0.1/30",
+      "route_exclude_address": ["192.0.2.0/24", "198.51.100.0/24"]
+    }
+  },
+  "catalog": {
+    "trusted_egress": {
+      "tunnels": ["egress-us", "egress-eu"],
+      "description": "Approved egress tunnels for geo-sensitive services"
+    },
+    "regional_finance": {
+      "when": "satisfiesAll(hasSuffix(\".com\", \".example\"), labelPrefix(\"bank-\", \"fin-\"))"
+    }
+  },
+  "routing": {
+    "bypass_suffixes": [".example"],
+    "bypass_exclude_suffixes": ["api.ai-service.example"],
+    "routes": ["203.0.113.0/24"],
+    "direct_process_names": ["corp-sync-agent"],
+    "rules": [
+      {
+        "id": "regional-finance-direct",
+        "when": "ref(\"regional_finance\")",
+        "action": "direct",
+        "description": "Route regional banking portals direct"
+      }
+    ]
+  },
+  "fail_closed": {
+    "enabled": true,
+    "rules": [
+      {
+        "name": "ai-service",
+        "domains": ["ai-service.example"],
+        "allowed_tunnels": ["egress-us", "egress-eu"]
+      }
+    ]
+  }
+}
+```
+
+### 6.3 `tun-wave config` / `tun-wave-configurator` Command Surface
+
+| Category | CLI Commands | JSON Query / Mutate Ops |
+| --- | --- | --- |
+| **Discovery & Validation** | `guide [--with-status]`, `schema`, `validate [--strict]`, `preview [--json]` | `config.get`, `tunnels.list` |
+| **DNS Controls** | `dns get [--json]`, `dns direct set [--address ip] [--port n] [--type udp\|tcp] [--route-exclude-cidr cidr] [--clear-route-exclude]`, `dns proxy set [--address ip] [--port n] [--type tls\|tcp\|udp\|auto] [--tls-server-name name]`, `dns strategy set <prefer_ipv4\|ipv4_only\|ipv6_only\|prefer_ipv6\|auto>` | Query: `dns.get`<br/>Mutate: `dns.direct.set`, `dns.proxy.set`, `dns.strategy.set` |
+| **TUN & Process Controls** | `tun get [--json]`, `tun set [--mtu n] [--stack system\|gvisor\|mixed\|auto] [--fallback-address cidr]`, `tun exclude list\|add\|remove <cidr...>` | Query: `tun.get`<br/>Mutate: `tun.set`, `tun.exclude.add`, `tun.exclude.remove`, `routing.processes.set` |
+| **DSL Rules, Catalog & Guards** | `rule list\|upsert\|delete\|eval`, `eval <host> [--ip ip] [--tunnel id]`, `catalog list\|upsert\|delete`, `guard list\|upsert\|delete` | Query: `rules.list`, `rules.eval`, `catalog.list`, `guards.list`<br/>Mutate: `rules.upsert`, `rules.delete`, `catalog.upsert`, `catalog.delete`, `guards.upsert`, `guards.delete` |
+| **Atomic Batches** | `mutate '<json>'`, `batch '<json>'` (supports `--dry-run`, `--no-apply`, `--json`, `-` stdin) | `tx.batch` (arbitrary ordered array of ops applied transactionally) |
+
+### 6.4 Six-Stage Atomic Mutation Pipeline & Refusal Codes
+
+Every mutation through `tun-wave config` executes six ordered stages; any refusal aborts with zero bytes modified on disk:
+
+```text
+1. Acquire advisory flock (<config>.lock) unless --dry-run
+2. Load raw JSON + unmarshal into isolated clone
+3. Apply mutation op(s) & surgically patch ONLY dirty JSON keys
+   (preserves untouched keys, explicit [] slices, and unknown extension fields)
+4. Validate exact patched bytes:
+   - Parse DSL + JSON AST
+   - Resolve catalog refs & reject cycles
+   - Enforce direct-DNS loop-free invariants, proxy-DNS non-exclusion, TUN MTU/CIDR/fallback bounds, known tunnels
+   - Render synthetic sing-box configs across every server/profile/backend & verify both
+     vpncore.ValidateSingBoxConfig (OS confinement) and singbox.ValidateDirectDNSContract (loop-free oracle)
+5. Stop here if --dry-run; otherwise write atomically (temp file + chmod 0600 + fsync + rename)
+6. Hot-apply via `tun-wave reconcile` unless --no-apply
+```
+
+Deterministic machine-readable refusal codes returned on error:
+
+- `refusal_invalid_dsl` — Syntax error, unknown predicate/operator, forbidden `dns.direct_resolver.type: "local"`, invalid IP/CIDR/port/MTU/stack/fallback, `/0` exclude, `route_exclude_cidr` not covering `dns.direct_resolver.address`, or any exclude covering `dns.proxy_resolver.address`.
+- `refusal_unknown_ref` — `ref("<id>")` references an undefined catalog entry.
+- `refusal_cycle_detected` — Cyclic `catalog` references (`a -> b -> a`).
+- `refusal_unknown_tunnel` — `inTunnel(...)` or `allowed_tunnels` names a tunnel not configured in `servers` (validated under `--strict` / mutations).
+
+---
+
+## 7. Verification Oracles & Operational Safety Boundaries
+
+### 7.1 Automated Offline Oracles
+
+Every change to routing, DNS, or TUN configuration is verified by four complementary offline oracles before any live tunnel is touched:
+
+1. **Direct-DNS Loop-Free Contract Oracle (`singbox.ValidateDirectDNSContract` & `directDNSContractViolation`):** Parses rendered `sing-box` JSON and asserts that no DNS server uses `"type": "local"`, `dns-direct` appears once with exact `type`, IP-literal `server`, `server_port`, and `"detour": "direct"` matching `cfg.DirectResolver()`, `outbounds[direct].domain_resolver` targets `"dns-direct"`, all DNS server references resolve to rendered tags, and `RouteExcludeCIDR` appears exactly once in `inbounds[tun].route_exclude_address`.
+2. **Differential Evaluator Parity Oracle (`dsl.Eval` vs `diag.EvaluateSingBoxConfig`):** Evaluates test hostnames/IPs through both the in-process Go DSL evaluator and the compiled `sing-box` JSON rule simulator to guarantee identical DNS server and outbound verdicts across all combinators, edge cases, and precedence tiers.
+3. **OS-Confinement & Native Runtime Schema Check:** Runs `vpncore.ValidateSingBoxConfig` (OS confinement boundary checks) in-process and `sing-box check -c <rendered.json>` (full `sing-box` protocol/schema validation) against the real `sing-box` binary in integration tests.
+4. **Live Dry-Run Inspection Commands:**
+   - `tun-wave config validate --strict`
+   - `tun-wave config preview --json`
+   - `tun-wave config dns get` / `tun-wave config tun get`
+   - `tun-wave config eval <host> --tunnel <id>`
+   - `tun-wave trace <host>` / `tun-wave doctor`
+
+### 7.2 Test-Host Safety Boundaries
+
+Modifying `utun*` interfaces, kernel routes, PF anchors, or `networksetup` DNS settings on an operator's primary workstation risks severing active SSH/agent control sessions or breaking live fail-closed guarantees. Therefore:
+
+- **Primary workstation:** Strictly read-only inspection (`config get/validate/preview/eval`, binary builds, `--no-apply` config edits only). Never start, stop, restart, or run `sing-box` TUN tests locally.
+- **Isolated dedicated test host:** All `go test -race -count=1 ./...` runs (which invoke `sing-box check`) and any live TUN/PF/DNS verification run exclusively on an isolated macOS test host over SSH with no active coding-agent sessions running on that host.

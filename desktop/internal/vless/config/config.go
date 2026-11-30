@@ -15,6 +15,7 @@ import (
 
 	"multi-tun/desktop/internal/anyconnect/openconnectcfg"
 	"multi-tun/desktop/internal/core/failclosed"
+	"multi-tun/desktop/internal/vless/dsl"
 )
 
 const legacyRepoConfigPath = "configs/local.json"
@@ -132,6 +133,7 @@ type ServerConfig struct {
 	Routing     *RoutingConfig           `json:"routing,omitempty"`
 	Engine      *EngineConfig            `json:"engine,omitempty"`
 	Singbox     *SingboxConfig           `json:"singbox,omitempty"`
+	DNS         *DNSConfig               `json:"dns,omitempty"`
 	Profiles    map[string]ProfileConfig `json:"profiles,omitempty"`
 }
 
@@ -158,6 +160,7 @@ type ProfileConfig struct {
 	Routing            *RoutingConfig            `json:"routing,omitempty"`
 	Engine             *EngineConfig             `json:"engine,omitempty"`
 	Singbox            *SingboxConfig            `json:"singbox,omitempty"`
+	DNS                *DNSConfig                `json:"dns,omitempty"`
 }
 
 type ProfileMatch struct {
@@ -223,18 +226,22 @@ type TUNConfig struct {
 	// 1.14 it is mixed in builds with gVisor (system otherwise); from 1.15 it is
 	// sing-tun's own stack, and the field is deprecated (removal planned for
 	// 1.17, where it must stay empty). The vpn-core helper bundles 1.13.3.
-	Stack string `json:"stack,omitempty"`
+	Stack               string   `json:"stack,omitempty"`
+	MTU                 int      `json:"mtu,omitempty"`
+	RouteExcludeAddress []string `json:"route_exclude_address,omitempty"`
+	FallbackAddress     string   `json:"fallback_address,omitempty"`
 }
 
 // tunStacks lists the accepted network.tun.stack values.
 var tunStacks = []string{"system", "gvisor", "mixed"}
 
 type RoutingConfig struct {
-	BypassSuffixes    []string          `json:"bypass_suffixes,omitempty"`
-	BypassExcludes    []string          `json:"bypass_exclude_suffixes,omitempty"`
-	Routes            []string          `json:"routes,omitempty"`
-	RouteDescriptions map[string]string `json:"route_descriptions,omitempty"`
-	Rules             []RoutingRule     `json:"rules,omitempty"`
+	BypassSuffixes     []string          `json:"bypass_suffixes,omitempty"`
+	BypassExcludes     []string          `json:"bypass_exclude_suffixes,omitempty"`
+	Routes             []string          `json:"routes,omitempty"`
+	RouteDescriptions  map[string]string `json:"route_descriptions,omitempty"`
+	Rules              []RoutingRule     `json:"rules,omitempty"`
+	DirectProcessNames []string          `json:"direct_process_names,omitempty"`
 }
 
 type EngineConfig struct {
@@ -276,7 +283,9 @@ type TLSClientConfig struct {
 }
 
 type DNSConfig struct {
-	ProxyResolver ProxyDNSConfig `json:"proxy_resolver,omitempty"`
+	ProxyResolver  ProxyDNSConfig  `json:"proxy_resolver,omitempty"`
+	DirectResolver DirectDNSConfig `json:"direct_resolver,omitempty"`
+	Strategy       string          `json:"strategy,omitempty"`
 }
 
 type LoggingConfig struct {
@@ -309,9 +318,10 @@ type RenderConfig struct {
 }
 
 type ProxyDNSConfig struct {
-	Address       string `json:"address"`
-	Port          int    `json:"port"`
-	TLSServerName string `json:"tls_server_name"`
+	Type          string `json:"type,omitempty"`
+	Address       string `json:"address,omitempty"`
+	Port          int    `json:"port,omitempty"`
+	TLSServerName string `json:"tls_server_name,omitempty"`
 }
 
 type PrivilegedLaunchConfig struct {
@@ -424,6 +434,9 @@ func Load(path string) (ProjectConfig, error) {
 		Source struct {
 			Mode string `json:"mode"`
 		} `json:"source"`
+		DNS struct {
+			ProxyResolver json.RawMessage `json:"proxy_resolver"`
+		} `json:"dns"`
 		Servers map[string]struct {
 			Source struct {
 				Mode string `json:"mode"`
@@ -432,6 +445,9 @@ func Load(path string) (ProjectConfig, error) {
 	}
 	if err := json.Unmarshal(raw, &modes); err != nil {
 		return ProjectConfig{}, err
+	}
+	if hasRawJSONObject(modes.DNS.ProxyResolver) {
+		cfg.DNS.ProxyResolver = ProxyDNSConfig{}
 	}
 	if strings.EqualFold(strings.TrimSpace(modes.Source.Mode), SourceModeAmnezia) {
 		cfg.Source.URL = ""
@@ -706,6 +722,12 @@ func (c ProjectConfig) Validate() error {
 	if err := c.ValidateDSL(false); err != nil {
 		return err
 	}
+	if err := c.validateDirectDNSAndTUN(); err != nil {
+		return err
+	}
+	if err := c.validateAllScopedDNSAndProcesses(); err != nil {
+		return err
+	}
 	effective, _, err := c.Effective(SelectionOptions{AllowMissingProfile: true})
 	if err != nil {
 		return err
@@ -899,6 +921,9 @@ func (c ProjectConfig) validateFlat() error {
 	if c.SourceMode() == SourceModeDirect && c.Source.Auth == nil && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.SourceURL())), "vless://") {
 		return errors.New("source.url must be a vless:// URI in direct mode")
 	}
+	if err := c.validateDirectDNSAndTUN(); err != nil {
+		return err
+	}
 	if c.EngineType() == EngineOpenConnect || c.SourceMode() == SourceModeOpenConnect {
 		if c.EngineType() != EngineOpenConnect || c.SourceMode() != SourceModeOpenConnect {
 			return errors.New("openconnect requires matching engine and source mode")
@@ -934,16 +959,6 @@ func (c ProjectConfig) validateFlat() error {
 	if c.EngineType() == EngineXray && c.XraySocksPort() <= 0 {
 		return errors.New("engine.xray.socks_port must be positive")
 	}
-	proxyResolver := c.ProxyResolver()
-	if proxyResolver.Address == "" {
-		return errors.New("dns.proxy_resolver.address is required")
-	}
-	if proxyResolver.Port <= 0 {
-		return errors.New("dns.proxy_resolver.port must be positive")
-	}
-	if proxyResolver.TLSServerName == "" {
-		return errors.New("dns.proxy_resolver.tls_server_name is required")
-	}
 	switch c.NetworkMode() {
 	case RenderModeTun:
 		if c.TunInterfaceName() == "" {
@@ -953,7 +968,9 @@ func (c ProjectConfig) validateFlat() error {
 			return errors.New("network.tun.addresses is required in tun mode")
 		}
 		if stack := strings.TrimSpace(c.Network.TUN.Stack); stack != "" && !slices.Contains(tunStacks, stack) {
-			return fmt.Errorf("network.tun.stack %q is not supported; use one of %s or leave it empty for the sing-box default", stack, strings.Join(tunStacks, ", "))
+			return dsl.WithPath(dsl.NewRefusal(dsl.RefusalInvalidDSL,
+				fmt.Sprintf("network.tun.stack %q is not supported; use one of %s or leave it empty for the sing-box default", stack, strings.Join(tunStacks, ", "))),
+				"network.tun.stack")
 		}
 	default:
 		return errors.New("network.mode must be tun")
@@ -1093,6 +1110,7 @@ func (c ProjectConfig) Effective(options SelectionOptions) (ProjectConfig, Effec
 	effective.Routing = mergeRoutingConfig(c.Routing, serverCfg.Routing)
 	effective.Engine = mergeEngineConfig(c.Engine, serverCfg.Engine)
 	effective.Singbox = mergeSingboxConfig(c.Singbox, serverCfg.Singbox)
+	effective.DNS = mergeDNSConfig(c.DNS, serverCfg.DNS)
 	if (serverCfg.Engine != nil && normalizeEngineType(serverCfg.Engine.Type) == EngineOpenConnect) || strings.EqualFold(serverCfg.Source.Mode, SourceModeOpenConnect) {
 		effective.Engine = &EngineConfig{Type: EngineOpenConnect}
 		effective.Source = serverCfg.Source
@@ -1121,6 +1139,7 @@ func (c ProjectConfig) Effective(options SelectionOptions) (ProjectConfig, Effec
 		effective.Routing = mergeRoutingConfig(effective.Routing, profileCfg.Routing)
 		effective.Engine = mergeEngineConfig(effective.Engine, profileCfg.Engine)
 		effective.Singbox = mergeSingboxConfig(effective.Singbox, profileCfg.Singbox)
+		effective.DNS = mergeDNSConfig(effective.DNS, profileCfg.DNS)
 		selector = firstNonEmpty(options.Selector, profileCfg.Selector, profileCfg.ProfileSelector, c.legacyDefaultProfileSelector())
 		transport = firstNonEmpty(options.Transport, profileCfg.profileTransport(), c.legacyDefaultProfileTransport())
 		match = cloneProfileMatch(profileCfg.Match)
@@ -1377,6 +1396,11 @@ func mergeRoutingConfig(base RoutingConfig, override *RoutingConfig) RoutingConf
 		result.Rules = mergeRoutingRules(base.Rules, override.Rules)
 	} else if base.Rules != nil {
 		result.Rules = cloneRoutingRules(base.Rules)
+	}
+	if override.DirectProcessNames != nil {
+		result.DirectProcessNames = cloneStrings(override.DirectProcessNames)
+	} else if base.DirectProcessNames != nil {
+		result.DirectProcessNames = cloneStrings(base.DirectProcessNames)
 	}
 	return result
 }
@@ -1917,14 +1941,22 @@ func (c ProjectConfig) SniffTimeout() string {
 	return strings.TrimSpace(c.Sniff().Timeout)
 }
 
+func hasRawJSONObject(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
 func (c ProjectConfig) ProxyResolver() ProxyDNSConfig {
-	if c.DNS.ProxyResolver.Address != "" || c.DNS.ProxyResolver.Port > 0 || c.DNS.ProxyResolver.TLSServerName != "" {
-		return c.DNS.ProxyResolver
+	if effective, ok := c.effectiveFromServers(); ok {
+		return effective.ProxyResolver()
+	}
+	if c.DNS.ProxyResolver.Address != "" || c.DNS.ProxyResolver.Port != 0 || c.DNS.ProxyResolver.TLSServerName != "" || c.DNS.ProxyResolver.Type != "" {
+		return resolveProxyDNS(c.DNS.ProxyResolver)
 	}
 	if c.Render != nil {
-		return c.Render.ProxyDNS
+		return resolveProxyDNS(c.Render.ProxyDNS)
 	}
-	return ProxyDNSConfig{}
+	return resolveProxyDNS(ProxyDNSConfig{})
 }
 
 func (c ProjectConfig) LaunchOrDefault() PrivilegedLaunchConfig {
