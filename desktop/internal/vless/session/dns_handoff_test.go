@@ -3,6 +3,7 @@ package session
 import (
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -97,10 +98,18 @@ func stubDNSHandoffHost(t *testing.T) {
 	t.Setenv("VLESS_TUN_ENABLE_DNS_HANDOFF", "")
 	prevRoute, prevOrder, prevGet := defaultRouteGetSession, networkServiceOrderSession, networkDNSServersSession
 	prevSet, prevScutil := setDNSServersPrivilegedSession, runScutilPrivilegedSession
+	prevFlushDNS, prevRestartWebKit := flushMacOSDNSCacheSession, restartWebKitNetworkingSession
 	t.Cleanup(func() {
 		defaultRouteGetSession, networkServiceOrderSession, networkDNSServersSession = prevRoute, prevOrder, prevGet
 		setDNSServersPrivilegedSession, runScutilPrivilegedSession = prevSet, prevScutil
+		flushMacOSDNSCacheSession, restartWebKitNetworkingSession = prevFlushDNS, prevRestartWebKit
 	})
+	flushMacOSDNSCacheSession = func() {
+		t.Fatal("unexpected macOS DNS cache flush")
+	}
+	restartWebKitNetworkingSession = func() {
+		t.Fatal("unexpected WebKit networking restart")
+	}
 	defaultRouteGetSession = func() ([]byte, error) { return []byte("  interface: en0\n"), nil }
 	networkServiceOrderSession = func() ([]byte, error) {
 		return []byte("(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n"), nil
@@ -281,4 +290,72 @@ func TestShouldApplySystemDNSHandoffDefaultsOnAndRespectsDisableEnv(t *testing.T
 	if shouldApplySystemDNSHandoff(config.RenderModeTun, StartOptions{OverlayDNSActive: true, SystemDNSServers: []string{"1.1.1.1"}}) {
 		t.Fatal("shouldApplySystemDNSHandoff() = true with explicit disable env")
 	}
+}
+
+func TestSystemDNSHandoffWebKitNetworkingFlush(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS-specific DNS handoff")
+	}
+	for _, method := range []string{"networksetup", "scutil"} {
+		t.Run("enabled/"+method, func(t *testing.T) {
+			stubDNSHandoffHost(t)
+			var order []string
+			if method == "networksetup" {
+				setDNSServersPrivilegedSession = func(string, string, int, string, []string) error {
+					order = append(order, "dns_handoff")
+					return nil
+				}
+			} else {
+				setDNSServersPrivilegedSession = func(string, string, int, string, []string) error {
+					return errors.New("networksetup unavailable")
+				}
+				runScutilPrivilegedSession = func(string, string, int, string) error {
+					order = append(order, "dns_handoff")
+					return nil
+				}
+			}
+			flushMacOSDNSCacheSession = func() {
+				order = append(order, "flush_dns_cache")
+			}
+			restartWebKitNetworkingSession = func() {
+				order = append(order, "restart_webkit")
+			}
+			current, options := dnsHandoffFixture(t, false)
+			options.FlushWebKitNetworking = true
+			if err := applySystemDNSHandoff(&current, options); err != nil {
+				t.Fatalf("applySystemDNSHandoff() error = %v", err)
+			}
+			if !slices.Equal(order, []string{"dns_handoff", "flush_dns_cache", "restart_webkit"}) {
+				t.Fatalf("execution order = %v, want [dns_handoff flush_dns_cache restart_webkit]", order)
+			}
+			logBytes, err := os.ReadFile(current.LogPath)
+			if err != nil {
+				t.Fatalf("read session log: %v", err)
+			}
+			logText := string(logBytes)
+			idxHandoff := strings.Index(logText, "dns_handoff_apply_ok")
+			idxFlush := strings.Index(logText, "[info] webkit_networking_flush_ok")
+			if idxHandoff < 0 || idxFlush < 0 || idxFlush <= idxHandoff {
+				t.Fatalf("expected [info] webkit_networking_flush_ok after dns_handoff_apply_ok in log:\n%s", logText)
+			}
+		})
+	}
+
+	t.Run("disabled_does_not_flush", func(t *testing.T) {
+		stubDNSHandoffHost(t)
+		setDNSServersPrivilegedSession = func(string, string, int, string, []string) error { return nil }
+		// stubDNSHandoffHost fails the test if flushMacOSDNSCacheSession or restartWebKitNetworkingSession is called.
+		current, options := dnsHandoffFixture(t, false)
+		options.FlushWebKitNetworking = false
+		if err := applySystemDNSHandoff(&current, options); err != nil {
+			t.Fatalf("applySystemDNSHandoff() error = %v", err)
+		}
+		logBytes, err := os.ReadFile(current.LogPath)
+		if err != nil {
+			t.Fatalf("read session log: %v", err)
+		}
+		if strings.Contains(string(logBytes), "webkit_networking_flush_ok") {
+			t.Fatalf("unexpected webkit_networking_flush_ok when disabled:\n%s", string(logBytes))
+		}
+	})
 }

@@ -99,6 +99,13 @@ flowchart TB
          Direct / Overlay Networks            Remote Egress Node
 ```
 
+### 2.1 PAC Coordination & Overlay SSO/IdP Bypass
+
+When a corporate overlay VPN (such as OpenConnect in split-include mode) runs alongside TunWave's primary egress TUN:
+
+- **Corporate intranet subnets and DNS zones** (e.g. `10.100.0.0/16`, `corp.example.com`) are discovered from the active overlay session (`OverlayDNS.Domains`, `OverlayDNS.RouteExcludes`, `OverlayDNS.Nameservers`, `OverlayDNS.Interface`). Intranet CIDRs are excluded from `utunN` (`route_exclude_address`) so the kernel sends them straight into `utunM`, while intranet domains resolve via `dns-overlay` (bound to `utunM`).
+- **PAC coordination & `overlay.bypass_domains`:** Corporate VPN gateways and external SSO/IdP login portals (e.g. `sso.corp.example.com`, `vpn-gw.corp.example.com`) often live inside the corporate parent domain (`corp.example.com`) yet must be reached over the physical ISP (`en0`) rather than inside `utunM` (otherwise authentication or PAC fetches deadlock before/during overlay renewal). Listing those endpoints in `overlay.bypass_domains` pins them ahead of `overlay.Domains` in `dns.rules` (`server: dns-direct`) and routes them via `outbound: direct`, keeping PAC/SSO authentication loop-free while intranet hosts remain on `dns-overlay`.
+
 ---
 
 ## 3. Split-Horizon DNS & The Loop-Free Direct-DNS Invariant
@@ -145,6 +152,16 @@ Because the resolver's IP is excluded in the macOS kernel routing table, packets
 - **AmneziaWG / UDP-Restricted Egress:** Some WireGuard-family egress hops intercept or blackhole external DoT (`853`) or `1.1.1.1`/`8.8.8.8` traffic inside the tunnel. When `dns.proxy_resolver.type` is left unset (`auto`), the AWG renderer automatically uses plain `tcp:53` over the encrypted SOCKS5 tunnel (`detour: "proxy"`) and defaults `dns.strategy` to `"ipv4_only"`. Operators can override both explicitly via `dns.proxy_resolver.type` (`tls` | `tcp` | `udp`), `dns.proxy_resolver.port`, and `dns.strategy` (`prefer_ipv4` | `ipv4_only` | `ipv6_only` | `prefer_ipv6`).
 - **Scoped Overrides:** `dns` settings can be set globally at root `dns` and overridden per `servers.<name>.dns` or `servers.<name>.profiles.<profile>.dns`, merged hierarchically in `ProjectConfig.Effective()`.
 
+### 3.5 Browser Networking & DNS Cache Flush on Tunnel Transitions (`dns.flush_webkit_networking`)
+
+When a tunnel starts, switches profiles, or reconnects on macOS while Safari or WebKit apps are open, macOS's stateless XPC networking daemon (`com.apple.WebKit.Networking`) can retain wedged in-flight socket pools or stalled `CachedCSSStyleSheet` / HTTP/3 connections opened before DNS handoff completed, causing browser tabs to spin indefinitely even though `curl` and CLI tools work cleanly.
+
+Setting `dns.flush_webkit_networking: true` (default `false`; configurable via `tun-wave config dns webkit-flush set true` or `dns.webkit_flush.set`) triggers a best-effort macOS flush immediately after `dns_handoff_apply_ok` on every tunnel start and reconnect:
+
+1. Flushes the macOS DNS cache (`dscacheutil -flushcache` and `killall -HUP mDNSResponder`, best-effort).
+2. Restarts the stateless WebKit networking XPC service (`killall -9 com.apple.WebKit.Networking`), which Safari respawns transparently in `<50ms` with a clean socket pool without closing or losing any open tabs.
+3. Emits `[info] webkit_networking_flush_ok` to the session log. Non-zero exit codes (for example when Safari is not running) never abort tunnel startup.
+
 ---
 
 ## 4. Kernel Routing vs Userspace `sing-box` Precedence Matrix
@@ -185,15 +202,15 @@ For all packets that enter the TUN (and DNS queries captured by `hijack-dns`), r
 
 ## 5. Anti-Bot, TLS Fingerprint & Geo-Consistency Controls
 
-### 5.1 Preventing Geo/DNS Asymmetry
+### 5.1 Preventing Geo/DNS Asymmetry, 3-D Secure & Multi-TLD Banking Split-Horizon
 
-Anti-bot WAFs and fraud engines correlate three signals per session:
+Anti-bot WAFs, payment processors, and fraud engines correlate three signals per session:
 
 1. **Client Egress IP ASN & Country** (observed on the TCP/QUIC connection).
 2. **DNS Resolver Geo / EDNS Client Subnet** (observed when selecting CDN edge POPs).
-3. **TLS Handshake & Transport Fingerprint** (ClientHello JA3/JA4, ALPN, fragmentation, MTU clamping).
+3. **TLS Handshake & L3/L4 Transport Fingerprint** (ClientHello JA3/JA4, ALPN, TCP MSS / MTU, fragmentation).
 
-When a service uses a multi-brand `.com` domain or CDN subdomain (for example `portal.regional-bank.example` or `static.regional-bank-cdn.example`) while only country-code TLDs are bypassed, naive suffix lists fail: either DNS resolves through `dns-proxy` while TCP connects `direct` (causing cross-region CDN mismatches), or both transit a foreign egress IP (triggering geo-blocks or account locks).
+A classic failure mode occurs during **3-D Secure (ACS / MIR) authentication and multi-TLD banking flows**: regional banks serve primary portals on domestic ccTLDs while hosting Access Control Servers (ACS), mobile-app APIs, and static asset CDNs on `.com` or `.st` domains (for example `acs.regional-bank.example` or `static.bank-cdn.com`). Naive ccTLD-only suffix lists break these flows: either DNS resolves through `dns-proxy` while TCP connects `direct` (causing cross-region CDN/cookie mismatches), or the `.com`/`.st` ACS callback exits from a foreign proxy IP and is immediately rejected by anti-fraud scoring—while bypassing all `.com` traffic globally would defeat the egress VPN.
 
 ### 5.2 Algebraic Composite Predicate DSL & Zero-Duplication Catalog
 
@@ -237,20 +254,27 @@ Because DNS queries only know the requested hostname (not the resolved IP addres
   - `satisfiesAny(hasSuffix(".example"), inCIDR("203.0.113.0/24"))` projects to `hasSuffix(".example")` (domain branch still holds unconditionally in DNS).
   - `not(inCIDR(...))` remains `Unknown` and is safely omitted from `dns.rules` (leaving DNS resolution to downstream rules / `dns-proxy` while `route.rules` evaluates the full IP predicate).
 
-### 5.4 Dual-Layer Fail-Closed Kill-Switches
+### 5.4 Dual-Layer Fail-Closed Kill-Switches for AI & Geo-Sensitive Services
 
-For services sensitive to egress geography (for example `ai-service.example` that must only ever traverse `egress-us` or `egress-eu`), TunWave combines two complementary layers:
+For AI/agent and geo-restricted services (built-in catalog: `codex`, `claude`, `antigravity`, plus custom services such as `ai-service.example` restricted to `egress-us` or `egress-eu`), TunWave combines two complementary layers:
 
 1. **Kernel PF Anchor Layer (`vpn-core`):** Maintains a persistent PF table of resolved service IPs and configured CIDRs per non-tunnel interface (`en0`, USB Ethernet, etc.), audited every 5 seconds by a watchdog. If the egress tunnel crashes or is stopped, connections fail immediately with `connection refused` / `no route` instead of falling back to the ISP interface.
 2. **Userspace `sing-box` Guard Layer:** Evaluates `fail_closed.rules` (`allowed_tunnels` and optional `when` DSL predicate) at render time:
    - If the active tunnel is **not** permitted, both `dns.rules` and `route.rules` emit high-priority `reject` rules (Priority 5).
    - If the active tunnel **is** permitted, matching domains are elevated into `proxy-exceptions` / `guard-proxy` (Priority 6) so no downstream direct rule can accidentally bypass them.
 
-### 5.5 Transport & TLS Hygiene
+### 5.5 Domestic L3/L4 Anti-Bot (TCP MSS / MTU 1400 vs 1500) vs Foreign-CDN CAPTCHA Split
 
-- **Configurable TUN MTU (`network.tun.mtu`, default `1400`):** Prevents outer-tunnel fragmentation and stalled TLS handshakes over WireGuard/VLESS encapsulations; validated within `576..65535`.
-- **Route Sniffing (`singbox.sniff`):** Enabled by default (`action: "sniff"`) so domain predicates match SNI/HTTP Host even when applications connect to cached IP literals.
-- **Outbound TLS Controls (`singbox.tls` & Profile uTLS):** Supports optional TLS ClientHello fragmentation, TLS record fragmentation, fallback delay, and TLS curve preferences via `singbox.tls`, combined with uTLS fingerprint selection from the subscription profile (`profile.Fingerprint`).
+Even when a domestic origin is routed `direct` inside `sing-box`, packets that enter the userspace TUN (`utunN`, default MTU `1400`) negotiate a reduced TCP MSS (`1360` bytes) and undergo userspace TCP stack termination—whereas native macOS sockets on `en0` negotiate standard Ethernet/Wi-Fi MTU `1500` (TCP MSS `1460` bytes) and native BSD TCP window options. Strict domestic L3/L4 anti-bot proxies correlate TCP SYN/MSS options against TLS JA3/JA4 fingerprints and challenge or block clients whose TCP MSS betrays a TUN hop.
+
+TunWave solves the asymmetric domestic-origin + foreign-CAPTCHA split cleanly across Tier 1 and Tier 2:
+
+1. **Native-Kernel MTU 1500 Bypass for Domestic Anti-Bot Origins:** Adding the origin's CIDR prefix to `routing.routes` (or `network.tun.route_exclude_address`) automatically injects it into `inbounds[0].route_exclude_address`. Packets bypass `utunN` completely in the macOS kernel routing table and leave `en0` with native kernel TCP MSS (`MTU 1500`), eliminating TUN-stack fingerprint mismatch.
+2. **Egress-Proxy Path for Foreign-CDN CAPTCHA APIs:** Many domestic sites embed third-party CAPTCHA widgets hosted on foreign CDNs that are throttled or blocked by regional ISP DPI. Because those third-party CAPTCHA domains are not matched by domestic direct rules or `route_exclude_address`, they naturally fall through to `dns-proxy` + `outbound: proxy`, allowing the native-MTU origin page and the proxied CAPTCHA challenge to succeed together.
+3. **Transport & TLS Controls:**
+   - **Configurable TUN MTU (`network.tun.mtu`, default `1400`):** Prevents outer-tunnel fragmentation over WireGuard/VLESS encapsulations; validated within `576..65535`.
+   - **Route Sniffing (`singbox.sniff`):** Enabled by default (`action: "sniff"`) so domain predicates match SNI/HTTP Host even when applications connect to cached IP literals.
+   - **Outbound TLS Controls (`singbox.tls` & Profile uTLS):** Supports optional TLS ClientHello fragmentation, TLS record fragmentation, fallback delay, and TLS curve preferences via `singbox.tls`, combined with uTLS fingerprint selection from the subscription profile (`profile.Fingerprint`).
 
 ---
 
@@ -270,6 +294,7 @@ Both `tun-wave` and `tun-wave-configurator` (a symlink to the same binary that d
 {
   "dns": {
     "strategy": "prefer_ipv4",
+    "flush_webkit_networking": true,
     "direct_resolver": {
       "type": "udp",
       "address": "77.88.8.8",
@@ -335,7 +360,7 @@ Both `tun-wave` and `tun-wave-configurator` (a symlink to the same binary that d
 | Category | CLI Commands | JSON Query / Mutate Ops |
 | --- | --- | --- |
 | **Discovery & Validation** | `guide [--with-status]`, `schema`, `validate [--strict]`, `preview [--json]` | `config.get`, `tunnels.list` |
-| **DNS Controls** | `dns get [--json]`, `dns direct set [--address ip] [--port n] [--type udp\|tcp] [--route-exclude-cidr cidr] [--clear-route-exclude]`, `dns proxy set [--address ip] [--port n] [--type tls\|tcp\|udp\|auto] [--tls-server-name name]`, `dns strategy set <prefer_ipv4\|ipv4_only\|ipv6_only\|prefer_ipv6\|auto>` | Query: `dns.get`<br/>Mutate: `dns.direct.set`, `dns.proxy.set`, `dns.strategy.set` |
+| **DNS Controls** | `dns get [--json]`, `dns direct set [--address ip] [--port n] [--type udp\|tcp] [--route-exclude-cidr cidr] [--clear-route-exclude]`, `dns proxy set [--address ip] [--port n] [--type tls\|tcp\|udp\|auto] [--tls-server-name name]`, `dns strategy set <prefer_ipv4\|ipv4_only\|ipv6_only\|prefer_ipv6\|auto>`, `dns webkit-flush set <true\|false>` | Query: `dns.get`<br/>Mutate: `dns.direct.set`, `dns.proxy.set`, `dns.strategy.set`, `dns.webkit_flush.set` |
 | **TUN & Process Controls** | `tun get [--json]`, `tun set [--mtu n] [--stack system\|gvisor\|mixed\|auto] [--fallback-address cidr]`, `tun exclude list\|add\|remove <cidr...>` | Query: `tun.get`<br/>Mutate: `tun.set`, `tun.exclude.add`, `tun.exclude.remove`, `routing.processes.set` |
 | **DSL Rules, Catalog & Guards** | `rule list\|upsert\|delete\|eval`, `eval <host> [--ip ip] [--tunnel id]`, `catalog list\|upsert\|delete`, `guard list\|upsert\|delete` | Query: `rules.list`, `rules.eval`, `catalog.list`, `guards.list`<br/>Mutate: `rules.upsert`, `rules.delete`, `catalog.upsert`, `catalog.delete`, `guards.upsert`, `guards.delete` |
 | **Atomic Batches** | `mutate '<json>'`, `batch '<json>'` (supports `--dry-run`, `--no-apply`, `--json`, `-` stdin) | `tx.batch` (arbitrary ordered array of ops applied transactionally) |

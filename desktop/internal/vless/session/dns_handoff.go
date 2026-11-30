@@ -19,6 +19,8 @@ const (
 	networksetupPath       = "/usr/sbin/networksetup"
 	routePath              = "/sbin/route"
 	scutilPath             = "/usr/sbin/scutil"
+	dscacheutilPath        = "/usr/bin/dscacheutil"
+	killallPath            = "/usr/bin/killall"
 	dnsHandoffModeScutil   = "scutil"
 	dnsHandoffModeFallback = "networksetup"
 )
@@ -54,6 +56,13 @@ var (
 		}
 		return runPrivilegedLoggedCommandWithInput(launchMode, logPath, maxLines, []string{scutilPath}, stdinData)
 	}
+	flushMacOSDNSCacheSession = func() {
+		_, _ = execCommand(dscacheutilPath, "-flushcache").CombinedOutput()
+		_, _ = execCommand(killallPath, "-HUP", "mDNSResponder").CombinedOutput()
+	}
+	restartWebKitNetworkingSession = func() {
+		_, _ = execCommand(killallPath, "-9", "com.apple.WebKit.Networking").CombinedOutput()
+	}
 )
 
 var (
@@ -75,6 +84,7 @@ func applySystemDNSHandoff(current *CurrentSession, options StartOptions) error 
 	// A scoped TUN resolver alone leaves macOS's primary resolver on the LAN.
 	// Update the primary network service without changing overlay search domains.
 	if err := applyNetworkServiceDNSHandoff(current, dnsServers); err == nil {
+		flushWebKitNetworkingIfEnabled(current, options)
 		return nil
 	} else {
 		appendSessionLog(*current, logLevelWarn, "dns_handoff_networksetup_failed interface=%s err=%v\n", strings.TrimSpace(options.InterfaceName), err)
@@ -82,7 +92,21 @@ func applySystemDNSHandoff(current *CurrentSession, options StartOptions) error 
 			return fmt.Errorf("network service DNS handoff failed: %v; scutil fallback failed: %w", err, fallbackErr)
 		}
 	}
+	flushWebKitNetworkingIfEnabled(current, options)
 	return nil
+}
+
+// flushWebKitNetworkingIfEnabled flushes the macOS DNS cache and restarts
+// com.apple.WebKit.Networking (which Safari respawns transparently without
+// closing tabs) immediately after DNS handoff succeeds when enabled via
+// dns.flush_webkit_networking.
+func flushWebKitNetworkingIfEnabled(current *CurrentSession, options StartOptions) {
+	if runtime.GOOS != "darwin" || !options.FlushWebKitNetworking {
+		return
+	}
+	flushMacOSDNSCacheSession()
+	restartWebKitNetworkingSession()
+	appendSessionLog(*current, logLevelInfo, "webkit_networking_flush_ok\n")
 }
 
 func applyScutilDNSHandoff(current *CurrentSession, options StartOptions, dnsServers []string) error {

@@ -283,9 +283,10 @@ type TLSClientConfig struct {
 }
 
 type DNSConfig struct {
-	ProxyResolver  ProxyDNSConfig  `json:"proxy_resolver,omitempty"`
-	DirectResolver DirectDNSConfig `json:"direct_resolver,omitempty"`
-	Strategy       string          `json:"strategy,omitempty"`
+	ProxyResolver         ProxyDNSConfig  `json:"proxy_resolver,omitempty"`
+	DirectResolver        DirectDNSConfig `json:"direct_resolver,omitempty"`
+	Strategy              string          `json:"strategy,omitempty"`
+	FlushWebKitNetworking *bool           `json:"flush_webkit_networking,omitempty"`
 }
 
 type LoggingConfig struct {

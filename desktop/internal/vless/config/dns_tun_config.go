@@ -91,6 +91,10 @@ func mergeDNSConfig(base DNSConfig, override *DNSConfig) DNSConfig {
 	if v := strings.TrimSpace(override.DirectResolver.RouteExcludeCIDR); v != "" {
 		result.DirectResolver.RouteExcludeCIDR = v
 	}
+	if override.FlushWebKitNetworking != nil {
+		v := *override.FlushWebKitNetworking
+		result.FlushWebKitNetworking = &v
+	}
 	return result
 }
 
@@ -229,6 +233,16 @@ func (c ProjectConfig) DNSStrategy() string {
 		return effective.DNSStrategy()
 	}
 	return strings.ToLower(strings.TrimSpace(c.DNS.Strategy))
+}
+
+// FlushWebKitNetworking reports whether macOS DNS cache flushing and
+// com.apple.WebKit.Networking XPC restart should run after DNS handoff on
+// tunnel start/reconnect (default false).
+func (c ProjectConfig) FlushWebKitNetworking() bool {
+	if effective, ok := c.effectiveFromServers(); ok {
+		return effective.FlushWebKitNetworking()
+	}
+	return c.DNS.FlushWebKitNetworking != nil && *c.DNS.FlushWebKitNetworking
 }
 
 // TunMTU returns the configured TUN MTU, or DefaultTunMTU (1400) when unset.

@@ -187,26 +187,27 @@ func (a *App) runConfigGuide(args []string) int {
 	prefix := a.configCmdPrefix()
 
 	type guideStatus struct {
-		ConfigPath       string                 `json:"config_path"`
-		ConfigPresent    bool                   `json:"config_present"`
-		Valid            bool                   `json:"valid"`
-		ValidationError  string                 `json:"validation_error,omitempty"`
-		RefusalCode      string                 `json:"refusal_code,omitempty"`
-		CatalogCount     int                    `json:"catalog_count"`
-		CatalogIDs       []string               `json:"catalog_ids,omitempty"`
-		RulesCount       int                    `json:"rules_count"`
-		Rules            []config.RoutingRule   `json:"rules,omitempty"`
-		BypassSuffixes   int                    `json:"bypass_suffixes"`
-		DirectRoutes     int                    `json:"direct_routes"`
-		GuardEnabled     bool                   `json:"guard_enabled"`
-		GuardServices    []string               `json:"guard_services,omitempty"`
-		AllowedTunnels   []string               `json:"allowed_tunnels,omitempty"`
-		KnownTunnels     []string               `json:"known_tunnels,omitempty"`
-		DirectDNS        config.DirectDNSConfig `json:"direct_dns"`
-		ProxyDNS         config.ProxyDNSConfig  `json:"proxy_dns"`
-		DNSStrategy      string                 `json:"dns_strategy,omitempty"`
-		TunMTU           int                    `json:"tun_mtu"`
-		TunRouteExcludes []string               `json:"tun_route_excludes,omitempty"`
+		ConfigPath            string                 `json:"config_path"`
+		ConfigPresent         bool                   `json:"config_present"`
+		Valid                 bool                   `json:"valid"`
+		ValidationError       string                 `json:"validation_error,omitempty"`
+		RefusalCode           string                 `json:"refusal_code,omitempty"`
+		CatalogCount          int                    `json:"catalog_count"`
+		CatalogIDs            []string               `json:"catalog_ids,omitempty"`
+		RulesCount            int                    `json:"rules_count"`
+		Rules                 []config.RoutingRule   `json:"rules,omitempty"`
+		BypassSuffixes        int                    `json:"bypass_suffixes"`
+		DirectRoutes          int                    `json:"direct_routes"`
+		GuardEnabled          bool                   `json:"guard_enabled"`
+		GuardServices         []string               `json:"guard_services,omitempty"`
+		AllowedTunnels        []string               `json:"allowed_tunnels,omitempty"`
+		KnownTunnels          []string               `json:"known_tunnels,omitempty"`
+		DirectDNS             config.DirectDNSConfig `json:"direct_dns"`
+		ProxyDNS              config.ProxyDNSConfig  `json:"proxy_dns"`
+		DNSStrategy           string                 `json:"dns_strategy,omitempty"`
+		FlushWebKitNetworking bool                   `json:"flush_webkit_networking"`
+		TunMTU                int                    `json:"tun_mtu"`
+		TunRouteExcludes      []string               `json:"tun_route_excludes,omitempty"`
 	}
 
 	var status *guideStatus
@@ -244,6 +245,7 @@ func (a *App) runConfigGuide(args []string) int {
 			st.DirectDNS = cfg.DirectResolver()
 			st.ProxyDNS = cfg.ProxyResolver()
 			st.DNSStrategy = cfg.DNSStrategy()
+			st.FlushWebKitNetworking = cfg.FlushWebKitNetworking()
 			st.TunMTU = cfg.TunMTU()
 			st.TunRouteExcludes = effectiveStaticRouteExcludes(cfg)
 			if fc, ferr := cfg.FailClosedPolicy(); ferr == nil {
@@ -307,7 +309,7 @@ func (a *App) runConfigGuide(args []string) int {
 	fmt.Fprintf(a.stdout, "- Discover schema: `%s schema`\n", prefix)
 	fmt.Fprintf(a.stdout, "- Query state: `%s query <config.get|rules.list|catalog.list|guards.list|tunnels.list|dns.get|tun.get|rules.eval>`\n", prefix)
 	fmt.Fprintf(a.stdout, "- Evaluate host: `%s eval <host> [--tunnel amnezia/us] [--json]`\n", prefix)
-	fmt.Fprintf(a.stdout, "- Configure direct/proxy DNS: `%s dns get` | `%s dns direct set --address <ip> --port 53 --type udp` | `%s dns proxy set ...` | `%s dns strategy set <strategy>`\n", prefix, prefix, prefix, prefix)
+	fmt.Fprintf(a.stdout, "- Configure direct/proxy DNS & WebKit flush: `%s dns get` | `%s dns direct set --address <ip> --port 53 --type udp` | `%s dns proxy set ...` | `%s dns strategy set <strategy>` | `%s dns webkit-flush set <true|false>`\n", prefix, prefix, prefix, prefix, prefix)
 	fmt.Fprintf(a.stdout, "- Configure TUN MTU & route excludes: `%s tun get` | `%s tun set --mtu 1400` | `%s tun exclude add|remove <cidr...>`\n", prefix, prefix, prefix)
 	fmt.Fprintf(a.stdout, "- Upsert rule: `%s rule upsert --id <id> --when \"<dsl>\" --action direct|proxy|reject [--description \"...\"] [--no-apply] [--dry-run]`\n", prefix)
 	fmt.Fprintf(a.stdout, "- Delete rule: `%s rule delete --id <id> [--no-apply]`\n", prefix)
@@ -334,11 +336,12 @@ func (a *App) runConfigGuide(args []string) int {
 		}
 		fmt.Fprintf(a.stdout, "- **Direct DNS:** `%s %s:%d` (TUN route exclude: `%s`)\n",
 			status.DirectDNS.Type, status.DirectDNS.Address, status.DirectDNS.Port, status.DirectDNS.RouteExcludeCIDR)
-		fmt.Fprintf(a.stdout, "- **Proxy DNS:** `%s:%d` (type=%s, tls_server_name=%s, strategy=%s)\n",
+		fmt.Fprintf(a.stdout, "- **Proxy DNS:** `%s:%d` (type=%s, tls_server_name=%s, strategy=%s, flush_webkit_networking=%t)\n",
 			status.ProxyDNS.Address, status.ProxyDNS.Port,
 			defaultIfEmpty(status.ProxyDNS.Type, "auto"),
 			defaultIfEmpty(status.ProxyDNS.TLSServerName, "none"),
-			defaultIfEmpty(status.DNSStrategy, "auto"))
+			defaultIfEmpty(status.DNSStrategy, "auto"),
+			status.FlushWebKitNetworking)
 		fmt.Fprintf(a.stdout, "- **TUN:** mtu=%d, effective_route_excludes=[%s]\n", status.TunMTU, joinOrNone(status.TunRouteExcludes))
 		fmt.Fprintf(a.stdout, "- **Legacy Routing:** bypass_suffixes=%d, direct_routes=%d\n", status.BypassSuffixes, status.DirectRoutes)
 		fmt.Fprintf(a.stdout, "- **Fail-Closed Guard:** enabled=%t, services=[%s], allowed_tunnels=[%s]\n",
@@ -410,7 +413,8 @@ func (a *App) runConfigSchema(args []string) int {
 				"fields":      []string{"type", "address", "port", "tls_server_name"},
 				"description": "In-tunnel resolver for dns-proxy (type tls|tcp|udp|auto; also overridable per servers.<name>.dns and servers.<name>.profiles.<profile>.dns).",
 			},
-			"dns.strategy": "Optional sing-box DNS strategy override: prefer_ipv4, ipv4_only, ipv6_only, prefer_ipv6, or auto.",
+			"dns.strategy":                "Optional sing-box DNS strategy override: prefer_ipv4, ipv4_only, ipv6_only, prefer_ipv6, or auto.",
+			"dns.flush_webkit_networking": "Optional boolean (default false). When true on macOS, flushes DNS cache and restarts com.apple.WebKit.Networking right after DNS handoff on tunnel start/reconnect.",
 			"network.tun": map[string]any{
 				"fields":      []string{"interface_name", "addresses", "stack", "mtu", "route_exclude_address", "fallback_address"},
 				"defaults":    map[string]any{"mtu": config.DefaultTunMTU, "fallback_address": config.DefaultTunFallbackAddress},
@@ -448,6 +452,7 @@ func (a *App) runConfigSchema(args []string) int {
 			"dns.direct.set":        map[string]any{"params": []string{"address?", "port?", "type?", "route_exclude_cidr?"}},
 			"dns.proxy.set":         map[string]any{"params": []string{"address?", "port?", "type?", "tls_server_name?"}},
 			"dns.strategy.set":      map[string]any{"params": []string{"strategy"}},
+			"dns.webkit_flush.set":  map[string]any{"params": []string{"flush_webkit_networking|enabled"}},
 			"tun.set":               map[string]any{"params": []string{"mtu?", "stack?", "fallback_address?"}},
 			"tun.exclude.add":       map[string]any{"params": []string{"cidrs"}},
 			"tun.exclude.remove":    map[string]any{"params": []string{"cidrs"}},
@@ -696,16 +701,17 @@ type mutateOpWire struct {
 	AllowedTunnels []string            `json:"allowed_tunnels,omitempty"`
 
 	// DNS / TUN / Process bypass fields
-	Address          *string  `json:"address,omitempty"`
-	Port             *int     `json:"port,omitempty"`
-	ResolverType     *string  `json:"type,omitempty"`
-	TLSServerName    *string  `json:"tls_server_name,omitempty"`
-	RouteExcludeCIDR *string  `json:"route_exclude_cidr,omitempty"`
-	Strategy         *string  `json:"strategy,omitempty"`
-	MTU              *int     `json:"mtu,omitempty"`
-	Stack            *string  `json:"stack,omitempty"`
-	FallbackAddress  *string  `json:"fallback_address,omitempty"`
-	ProcessNames     []string `json:"process_names,omitempty"`
+	Address               *string  `json:"address,omitempty"`
+	Port                  *int     `json:"port,omitempty"`
+	ResolverType          *string  `json:"type,omitempty"`
+	TLSServerName         *string  `json:"tls_server_name,omitempty"`
+	RouteExcludeCIDR      *string  `json:"route_exclude_cidr,omitempty"`
+	Strategy              *string  `json:"strategy,omitempty"`
+	FlushWebKitNetworking *bool    `json:"flush_webkit_networking,omitempty"`
+	MTU                   *int     `json:"mtu,omitempty"`
+	Stack                 *string  `json:"stack,omitempty"`
+	FallbackAddress       *string  `json:"fallback_address,omitempty"`
+	ProcessNames          []string `json:"process_names,omitempty"`
 
 	// Batch ops
 	Ops []mutateOpWire `json:"ops,omitempty"`
@@ -715,34 +721,35 @@ type mutateOpWire struct {
 // or a native JSON AST object for `when`.
 func (m *mutateOpWire) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Op               string               `json:"op"`
-		Rule             *config.RoutingRule  `json:"rule,omitempty"`
-		ID               string               `json:"id,omitempty"`
-		When             json.RawMessage      `json:"when,omitempty"`
-		Action           string               `json:"action,omitempty"`
-		Outbound         string               `json:"outbound,omitempty"`
-		DNSServer        string               `json:"dns_server,omitempty"`
-		Enabled          *bool                `json:"enabled,omitempty"`
-		Description      string               `json:"description,omitempty"`
-		Entry            *config.CatalogEntry `json:"entry,omitempty"`
-		Tunnels          []string             `json:"tunnels,omitempty"`
-		Guard            *failclosed.Service  `json:"guard,omitempty"`
-		Name             string               `json:"name,omitempty"`
-		Domains          []string             `json:"domains,omitempty"`
-		Hosts            []string             `json:"hosts,omitempty"`
-		CIDRs            []string             `json:"cidrs,omitempty"`
-		AllowedTunnels   []string             `json:"allowed_tunnels,omitempty"`
-		Address          *string              `json:"address,omitempty"`
-		Port             *int                 `json:"port,omitempty"`
-		ResolverType     *string              `json:"type,omitempty"`
-		TLSServerName    *string              `json:"tls_server_name,omitempty"`
-		RouteExcludeCIDR *string              `json:"route_exclude_cidr,omitempty"`
-		Strategy         *string              `json:"strategy,omitempty"`
-		MTU              *int                 `json:"mtu,omitempty"`
-		Stack            *string              `json:"stack,omitempty"`
-		FallbackAddress  *string              `json:"fallback_address,omitempty"`
-		ProcessNames     []string             `json:"process_names,omitempty"`
-		Ops              []mutateOpWire       `json:"ops,omitempty"`
+		Op                    string               `json:"op"`
+		Rule                  *config.RoutingRule  `json:"rule,omitempty"`
+		ID                    string               `json:"id,omitempty"`
+		When                  json.RawMessage      `json:"when,omitempty"`
+		Action                string               `json:"action,omitempty"`
+		Outbound              string               `json:"outbound,omitempty"`
+		DNSServer             string               `json:"dns_server,omitempty"`
+		Enabled               *bool                `json:"enabled,omitempty"`
+		Description           string               `json:"description,omitempty"`
+		Entry                 *config.CatalogEntry `json:"entry,omitempty"`
+		Tunnels               []string             `json:"tunnels,omitempty"`
+		Guard                 *failclosed.Service  `json:"guard,omitempty"`
+		Name                  string               `json:"name,omitempty"`
+		Domains               []string             `json:"domains,omitempty"`
+		Hosts                 []string             `json:"hosts,omitempty"`
+		CIDRs                 []string             `json:"cidrs,omitempty"`
+		AllowedTunnels        []string             `json:"allowed_tunnels,omitempty"`
+		Address               *string              `json:"address,omitempty"`
+		Port                  *int                 `json:"port,omitempty"`
+		ResolverType          *string              `json:"type,omitempty"`
+		TLSServerName         *string              `json:"tls_server_name,omitempty"`
+		RouteExcludeCIDR      *string              `json:"route_exclude_cidr,omitempty"`
+		Strategy              *string              `json:"strategy,omitempty"`
+		FlushWebKitNetworking *bool                `json:"flush_webkit_networking,omitempty"`
+		MTU                   *int                 `json:"mtu,omitempty"`
+		Stack                 *string              `json:"stack,omitempty"`
+		FallbackAddress       *string              `json:"fallback_address,omitempty"`
+		ProcessNames          []string             `json:"process_names,omitempty"`
+		Ops                   []mutateOpWire       `json:"ops,omitempty"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -758,34 +765,35 @@ func (m *mutateOpWire) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*m = mutateOpWire{
-		Op:               raw.Op,
-		Rule:             raw.Rule,
-		ID:               raw.ID,
-		When:             whenStr,
-		Action:           raw.Action,
-		Outbound:         raw.Outbound,
-		DNSServer:        raw.DNSServer,
-		Enabled:          raw.Enabled,
-		Description:      raw.Description,
-		Entry:            raw.Entry,
-		Tunnels:          raw.Tunnels,
-		Guard:            raw.Guard,
-		Name:             raw.Name,
-		Domains:          raw.Domains,
-		Hosts:            raw.Hosts,
-		CIDRs:            raw.CIDRs,
-		AllowedTunnels:   raw.AllowedTunnels,
-		Address:          raw.Address,
-		Port:             raw.Port,
-		ResolverType:     raw.ResolverType,
-		TLSServerName:    raw.TLSServerName,
-		RouteExcludeCIDR: raw.RouteExcludeCIDR,
-		Strategy:         raw.Strategy,
-		MTU:              raw.MTU,
-		Stack:            raw.Stack,
-		FallbackAddress:  raw.FallbackAddress,
-		ProcessNames:     raw.ProcessNames,
-		Ops:              raw.Ops,
+		Op:                    raw.Op,
+		Rule:                  raw.Rule,
+		ID:                    raw.ID,
+		When:                  whenStr,
+		Action:                raw.Action,
+		Outbound:              raw.Outbound,
+		DNSServer:             raw.DNSServer,
+		Enabled:               raw.Enabled,
+		Description:           raw.Description,
+		Entry:                 raw.Entry,
+		Tunnels:               raw.Tunnels,
+		Guard:                 raw.Guard,
+		Name:                  raw.Name,
+		Domains:               raw.Domains,
+		Hosts:                 raw.Hosts,
+		CIDRs:                 raw.CIDRs,
+		AllowedTunnels:        raw.AllowedTunnels,
+		Address:               raw.Address,
+		Port:                  raw.Port,
+		ResolverType:          raw.ResolverType,
+		TLSServerName:         raw.TLSServerName,
+		RouteExcludeCIDR:      raw.RouteExcludeCIDR,
+		Strategy:              raw.Strategy,
+		FlushWebKitNetworking: raw.FlushWebKitNetworking,
+		MTU:                   raw.MTU,
+		Stack:                 raw.Stack,
+		FallbackAddress:       raw.FallbackAddress,
+		ProcessNames:          raw.ProcessNames,
+		Ops:                   raw.Ops,
 	}
 	return nil
 }
@@ -1362,27 +1370,28 @@ func (a *App) runConfigPreview(args []string) int {
 	proxyDNS := cfg.ProxyResolver()
 	tunExcludes := effectiveStaticRouteExcludes(cfg)
 	payload := map[string]any{
-		"config_path":               resolvedPath,
-		"active_tunnels":            tunnels,
-		"dns_direct":                directDNS,
-		"dns_proxy":                 proxyDNS,
-		"dns_strategy":              cfg.DNSStrategy(),
-		"tun_mtu":                   cfg.TunMTU(),
-		"tun_route_exclude_address": tunExcludes,
-		"compiled_guard_dns":        bundle.GuardBlockDNSRules,
-		"compiled_guard_route":      bundle.GuardBlockRouteRules,
-		"compiled_guard_exc_dns":    bundle.GuardProxyDNSRules,
-		"compiled_guard_exc_route":  bundle.GuardProxyRouteRules,
-		"compiled_dns_rules":        bundle.RoutingDNSRules,
-		"compiled_route_rules":      bundle.RoutingRouteRules,
-		"rules":                     bundle.Preview,
+		"config_path":                 resolvedPath,
+		"active_tunnels":              tunnels,
+		"dns_direct":                  directDNS,
+		"dns_proxy":                   proxyDNS,
+		"dns_strategy":                cfg.DNSStrategy(),
+		"dns_flush_webkit_networking": cfg.FlushWebKitNetworking(),
+		"tun_mtu":                     cfg.TunMTU(),
+		"tun_route_exclude_address":   tunExcludes,
+		"compiled_guard_dns":          bundle.GuardBlockDNSRules,
+		"compiled_guard_route":        bundle.GuardBlockRouteRules,
+		"compiled_guard_exc_dns":      bundle.GuardProxyDNSRules,
+		"compiled_guard_exc_route":    bundle.GuardProxyRouteRules,
+		"compiled_dns_rules":          bundle.RoutingDNSRules,
+		"compiled_route_rules":        bundle.RoutingRouteRules,
+		"rules":                       bundle.Preview,
 	}
 	if *asJSON {
 		return writeConfigJSON(a.stdout, payload)
 	}
 	fmt.Fprintf(a.stdout, "preview (%s) active_tunnels=[%s]\n", resolvedPath, joinOrNone(tunnels))
 	fmt.Fprintf(a.stdout, "  dns-direct: %s %s:%d (tun exclude: %s)\n", directDNS.Type, directDNS.Address, directDNS.Port, directDNS.RouteExcludeCIDR)
-	fmt.Fprintf(a.stdout, "  dns-proxy:  %s:%d (type=%s, strategy=%s)\n", proxyDNS.Address, proxyDNS.Port, defaultIfEmpty(proxyDNS.Type, "auto"), defaultIfEmpty(cfg.DNSStrategy(), "auto"))
+	fmt.Fprintf(a.stdout, "  dns-proxy:  %s:%d (type=%s, strategy=%s, flush_webkit_networking=%t)\n", proxyDNS.Address, proxyDNS.Port, defaultIfEmpty(proxyDNS.Type, "auto"), defaultIfEmpty(cfg.DNSStrategy(), "auto"), cfg.FlushWebKitNetworking())
 	fmt.Fprintf(a.stdout, "  tun:        mtu=%d route_exclude_address=[%s]\n", cfg.TunMTU(), joinOrNone(tunExcludes))
 	if len(bundle.Preview) == 0 {
 		fmt.Fprintln(a.stdout, "  (no DSL routing or guard rules configured)")
@@ -1459,6 +1468,7 @@ type mutatedSections struct {
 	dnsDirect       bool
 	dnsProxy        bool
 	dnsStrategy     bool
+	dnsFlushWebKit  bool
 	tunMTU          bool
 	tunStack        bool
 	tunFallback     bool
@@ -1526,7 +1536,7 @@ func patchConfigRawJSON(rawBytes []byte, candidate config.ProjectConfig, dirty m
 			root["routing"] = b
 		}
 	}
-	if dirty.dnsDirect || dirty.dnsProxy || dirty.dnsStrategy {
+	if dirty.dnsDirect || dirty.dnsProxy || dirty.dnsStrategy || dirty.dnsFlushWebKit {
 		dnsObj := map[string]json.RawMessage{}
 		if existing, ok := root["dns"]; ok && len(bytes.TrimSpace(existing)) > 0 && !bytes.Equal(bytes.TrimSpace(existing), []byte("null")) {
 			if err := json.Unmarshal(existing, &dnsObj); err != nil {
@@ -1566,6 +1576,17 @@ func patchConfigRawJSON(rawBytes []byte, candidate config.ProjectConfig, dirty m
 					return nil, err
 				}
 				dnsObj["strategy"] = b
+			}
+		}
+		if dirty.dnsFlushWebKit {
+			if candidate.DNS.FlushWebKitNetworking == nil {
+				delete(dnsObj, "flush_webkit_networking")
+			} else {
+				b, err := json.Marshal(*candidate.DNS.FlushWebKitNetworking)
+				if err != nil {
+					return nil, err
+				}
+				dnsObj["flush_webkit_networking"] = b
 			}
 		}
 		if len(dnsObj) == 0 {
@@ -2096,6 +2117,19 @@ func applySingleMutationOp(cfg *config.ProjectConfig, op mutateOpWire, dirty *mu
 		cfg.DNS.Strategy = v
 		dirty.dnsStrategy = true
 		return fmt.Sprintf("dns.strategy.set(%s)", defaultIfEmpty(cfg.DNS.Strategy, "auto")), nil
+
+	case "dns.webkit_flush.set":
+		val := op.FlushWebKitNetworking
+		if val == nil {
+			val = op.Enabled
+		}
+		if val == nil {
+			return "", dsl.NewRefusal(dsl.RefusalInvalidDSL, "dns.webkit_flush.set requires flush_webkit_networking (or enabled) boolean field")
+		}
+		v := *val
+		cfg.DNS.FlushWebKitNetworking = &v
+		dirty.dnsFlushWebKit = true
+		return fmt.Sprintf("dns.webkit_flush.set(%t)", v), nil
 
 	case "tun.set":
 		changed := false
