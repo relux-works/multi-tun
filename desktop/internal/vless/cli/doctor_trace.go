@@ -205,6 +205,14 @@ func newDiagnosticsDeps(path string, timeout time.Duration) diag.Deps {
 		}
 		return paths, err
 	}
+	d.Coexistence = func(ctx context.Context) diag.CoexistenceHealth {
+		load()
+		var resolverFiles []string
+		if d.ResolverFiles != nil {
+			resolverFiles, _ = d.ResolverFiles(ctx)
+		}
+		return collectCoexistenceHealth(ctx, cfg, cfgErr == nil, resolverFiles, d.ResolveIP)
+	}
 	return d
 }
 

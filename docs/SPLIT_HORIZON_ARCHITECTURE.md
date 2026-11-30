@@ -438,9 +438,71 @@ Deterministic machine-readable refusal codes returned on error:
 
 ---
 
-## 7. Verification Oracles & Operational Safety Boundaries
+## 7. Third-Party Network Extension & Content-Filter Coexistence
 
-### 7.1 Automated Offline Oracles
+Workstations running TunWave frequently also run macOS Network Extension content filters (such as **AdGuard for Mac** in `Network Extension` mode) alongside Safari extensions and corporate Proxy Auto-Config (PAC) profiles. Safe coexistence requires keeping packet interception, DNS authority, and TLS termination strictly partitioned.
+
+### 7.1 Packet Layering (`NETransparentProxyProvider` vs `utun` & PF)
+
+On macOS, a content filter's `NETransparentProxyProvider` (`flow divert`) intercepts application sockets **above** the BSD routing table and `utun` interfaces, whereas TunWave's `sing-box` TUN (`utunN`), corporate overlay (`utunM`), and `vpn-core` PF fail-closed anchor operate **below** socket creation:
+
+```text
+Browser / App Socket
+   |
+   v
+NETransparentProxyProvider (e.g. AdGuard flow divert — L4/L7 socket filter)
+   |  (bypassed for excluded binaries; HTTPS-filtered only for listed browser apps)
+   v
+macOS BSD Routing Table (utunN egress TUN | utunM corporate overlay | en0 direct)
+   |
+   v
+sing-box TUN Frontend (sniff + hijack-dns + split-horizon DNS/route rules)
+   |
+   v
+vpn-core PF Fail-Closed Anchor (en0 physical egress guard)
+```
+
+Because `NETransparentProxyProvider` operates on sockets and does not modify PF anchors, it can coexist cleanly with TunWave **provided** three boundaries are respected: DNS authority, process exclusions, and proxy/filter deduplication.
+
+### 7.2 Single DNS Authority (Why Third-Party Port-53 DNS Proxies Conflict)
+
+When a third-party Network Extension enables system-wide DNS Protection / port-53 proxying, it intercepts DNS queries **ahead** of `sing-box` `hijack-dns` and macOS `/etc/resolver/*` supplemental resolvers:
+
+- Blocklists can sinkhole internal corporate overlay or regional telemetry domains to `0.0.0.0` / `::` before `dns-overlay` or `dns-direct` ever sees the query.
+- Split-horizon DNS consistency breaks if the third-party DNS proxy forwards queries over its own upstream resolver instead of `dns-direct` / `dns-proxy` / `dns-overlay`.
+
+**Coexistence Rule:** Disable third-party system DNS Protection (for example AdGuard DNS Protection) so TunWave's `sing-box` `hijack-dns` and `/etc/resolver/*` remain the sole DNS authority. Browser-level HTTPS cosmetic and scriptlet ad-blocking remains fully functional without DNS Protection.
+
+### 7.3 Mandatory Process Exclusions
+
+1. **Tunnel & Sidecar Binaries (Hard Requirement — Never Filter):**
+   `sing-box`, `tun-wave`, `tun-wave-configurator`, `vless-tun`, `openconnect`, `awg-proxy`, `amnezia-awg`, `vpn-core`, `works.relux.vpn-core`, `vpn-auth`, and `xray` MUST remain excluded from third-party `FilteringProcesses`. Intercepting or MITM-terminating tunnel binaries breaks encrypted transport handshakes, triggers certificate-pinning failures, or creates feedback loops.
+2. **Long-Lived AI & CLI Agent Streams (Recommended Exclusion):**
+   CLI and IDE agent binaries (`claude`, `claude-code`, `codex`, `agy`, `antigravity`, `language_server`, `language_server_macos_arm`, plus any service registered in `fail_closed.services`) maintain long-lived HTTP/2 and SSE TLS streams. Keeping them outside `FilteringProcesses` guarantees zero flow-divert TLS re-encryption overhead or mid-stream resets.
+
+### 7.4 Double-Filtering, Overlay PAC, and Client-Side Mutation Triage
+
+- **Safari Double-Filtering:** Running `AdGuard for Mac` network HTTPS filtering simultaneously with `AdGuard for Safari` applies overlapping content-blocking rules to the same browser responses, increasing page latency and breakage risk. Disable redundant Safari content blockers when system-level HTTPS filtering is active.
+- **Corporate Overlay PAC:** When macOS sets `ProxyAutoConfigEnable=1` for an overlay-scoped PAC URL, a Network Extension configured to follow system proxy settings may repeatedly fail to fetch the PAC file outside the corporate network. Configure the filter's upstream proxy to **No proxy** and let TunWave handle routing.
+- **Client-Side Mutations vs Routing Faults:** If a web application returns `HTTP 200` and traces cleanly through `tun-wave trace <host>` (matching `dns-direct` + `direct` egress) yet specific interactive widgets fail to load in Safari while succeeding in native mobile apps or when filtering is paused, check for HTML/JS `$replace` rules, `remove-cookie` scriptlets, or Stealth Mode header/cookie/URL-parameter stripping before modifying VPN routes. Also ensure any companion regional asset/CDN domains used by direct-routed portals are included in `routing.bypass_suffixes` or DSL rules so subresources remain geo-consistent.
+
+### 7.5 Automated Read-Only Checks (`tun-wave doctor`)
+
+`tun-wave doctor` (both human-readable text and `--json` under `"coexistence"`) performs a strictly read-only macOS coexistence audit inspecting `systemextensionsctl list`, `scutil --proxy`, process command names, strictly allowlisted non-secret preference keys (`FilteringEnabled`, `NetworkServiceType`, `StealthEnabled`, `StealthStripUrl`, `DnsProxyEnabled`, `DnsFilteringEnabled`, `DnsProxyActiveProtocols`, `FilteringProcessesV2` / `FilteringProcesses` / `FilteringProcessesV2Old` — never license keys, auth tokens, certificates, or browsing history), enabled DNS filter names (`sqlite3 -readonly`), and bounded live DNS sinkhole probes (`/etc/resolver/*` overlay domains, configured multi-label `routing.bypass_suffixes` domains, and generic canary `ad.doubleclick.net` to avoid false positives when cached filter DB entries remain after DNS Protection is turned off):
+
+| Finding Code | Severity | Condition Detected |
+| --- | --- | --- |
+| `adguard_tunnel_binary_filtered` | `fail` (`warn` if inactive) | An enabled AdGuard `FilteringProcesses` entry matches a TunWave tunnel/sidecar binary (marks `doctor` unhealthy when protection is active). |
+| `adguard_agent_binary_filtered` | `warn` | An enabled AdGuard `FilteringProcesses` entry matches a protected AI/CLI agent or configured `fail_closed` service binary. |
+| `adguard_dns_proxy_conflict` | `warn` | AdGuard DNS Protection is actively intercepting/sinkholing port-53 queries ahead of TunWave split-horizon DNS. |
+| `adguard_safari_double_filtering` | `warn` | Both AdGuard for Mac network filtering and AdGuard for Safari extension are active simultaneously. |
+| `adguard_pac_conflict` | `warn` | macOS `ProxyAutoConfigEnable=1` is active alongside the AdGuard Network Extension (PAC URL credentials/query/fragment redacted). |
+
+---
+
+## 8. Verification Oracles & Operational Safety Boundaries
+
+### 8.1 Automated Offline Oracles
 
 Every change to routing, DNS, or TUN configuration is verified by four complementary offline oracles before any live tunnel is touched:
 
@@ -454,7 +516,7 @@ Every change to routing, DNS, or TUN configuration is verified by four complemen
    - `tun-wave config eval <host> --tunnel <id>`
    - `tun-wave trace <host>` / `tun-wave doctor`
 
-### 7.2 Test-Host Safety Boundaries
+### 8.2 Test-Host Safety Boundaries
 
 Modifying `utun*` interfaces, kernel routes, PF anchors, or `networksetup` DNS settings on an operator's primary workstation risks severing active SSH/agent control sessions or breaking live fail-closed guarantees. Therefore:
 
