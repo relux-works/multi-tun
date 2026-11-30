@@ -1,0 +1,686 @@
+package stack
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+)
+
+type reconnectFakeProvider struct {
+	mu             sync.Mutex
+	kind           ProviderKind
+	log            *eventLog
+	active         map[string]bool
+	statusText     map[string]string
+	iface          map[string]string
+	logPaths       map[string]string
+	sessionSeq     int
+	sessionIDs     map[string]string
+	failStarts     map[string]int // countdown of start failures
+	overlayRoute   []string
+	overlayDNS     []string
+	overlayIface   string
+	prepareGateway []string
+}
+
+func newReconnectFakeProvider(kind ProviderKind, log *eventLog) *reconnectFakeProvider {
+	return &reconnectFakeProvider{
+		kind:           kind,
+		log:            log,
+		active:         map[string]bool{},
+		statusText:     map[string]string{},
+		iface:          map[string]string{},
+		logPaths:       map[string]string{},
+		sessionIDs:     map[string]string{},
+		failStarts:     map[string]int{},
+		overlayRoute:   []string{"10.100.0.0/16", "203.0.113.1/32"},
+		overlayDNS:     []string{"10.100.0.53"},
+		overlayIface:   "utun7",
+		prepareGateway: []string{"203.0.113.1/32"},
+	}
+}
+
+func (f *reconnectFakeProvider) Kind() ProviderKind { return f.kind }
+
+func (f *reconnectFakeProvider) Prepare(ctx context.Context, s MemberSpec, _ []PreparedMember) (PreparedMember, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.log.add("prepare:" + s.Selector)
+	m := PreparedMember{Spec: s}
+	if s.Role == "overlay" {
+		m.Routing = RoutingFragment{RouteExcludes: append([]string(nil), f.prepareGateway...), DirectProcess: []string{"openconnect"}}
+	}
+	return m, ctx.Err()
+}
+
+func (f *reconnectFakeProvider) Start(ctx context.Context, m PreparedMember, _ RoutingFragment, _ DNSFragment) (MemberState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.log.add("start:" + m.Spec.Selector)
+	if n := f.failStarts[m.Spec.Server]; n > 0 {
+		f.failStarts[m.Spec.Server] = n - 1
+		return MemberState{Spec: m.Spec, Active: false, Status: "failed"}, errors.New("simulated upstream unreachable")
+	}
+	f.sessionSeq++
+	sid := fmt.Sprintf("sess-%s-%d", m.Spec.Server, f.sessionSeq)
+	f.active[m.Spec.Server] = true
+	f.statusText[m.Spec.Server] = "active"
+	f.sessionIDs[m.Spec.Server] = sid
+	iface := f.iface[m.Spec.Server]
+	if iface == "" {
+		if m.Spec.Role == "overlay" {
+			iface = f.overlayIface
+		} else {
+			iface = "utun233"
+		}
+	}
+	f.iface[m.Spec.Server] = iface
+	return MemberState{
+		Spec:      m.Spec,
+		Active:    true,
+		Status:    "active",
+		SessionID: sid,
+		PID:       1000 + f.sessionSeq,
+		Interface: iface,
+		LogPath:   f.logPaths[m.Spec.Server],
+	}, ctx.Err()
+}
+
+func (f *reconnectFakeProvider) Stop(ctx context.Context, s MemberSpec, _ bool, _ time.Duration) (MemberState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.log.add("stop:" + s.Selector)
+	f.active[s.Server] = false
+	f.statusText[s.Server] = "inactive"
+	return MemberState{Spec: s, Active: false, Status: "inactive"}, ctx.Err()
+}
+
+func (f *reconnectFakeProvider) Status(ctx context.Context, s MemberSpec) (MemberState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	active := f.active[s.Server]
+	st := f.statusText[s.Server]
+	if st == "" {
+		if active {
+			st = "active"
+		} else {
+			st = "inactive"
+		}
+	}
+	return MemberState{
+		Spec:      s,
+		Active:    active,
+		Status:    st,
+		SessionID: f.sessionIDs[s.Server],
+		PID:       1001,
+		Interface: f.iface[s.Server],
+		LogPath:   f.logPaths[s.Server],
+	}, ctx.Err()
+}
+
+func (f *reconnectFakeProvider) Fragments(_ context.Context, s MemberSpec) (RoutingFragment, DNSFragment, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return RoutingFragment{
+			RouteExcludes: append([]string(nil), f.overlayRoute...),
+			DirectProcess: []string{"openconnect"},
+		}, DNSFragment{
+			Domains:     []string{"corp.example"},
+			Nameservers: append([]string(nil), f.overlayDNS...),
+			Interface:   f.overlayIface,
+		}, nil
+}
+
+func (f *reconnectFakeProvider) Reconcile(ctx context.Context, s MemberSpec, _ RoutingFragment, _ DNSFragment) (MemberState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.log.add("reconcile:" + s.Selector)
+	f.sessionSeq++
+	f.sessionIDs[s.Server] = fmt.Sprintf("reconciled-%d", f.sessionSeq)
+	return MemberState{
+		Spec:      s,
+		Active:    true,
+		Status:    "active",
+		SessionID: f.sessionIDs[s.Server],
+		PID:       2000 + f.sessionSeq,
+		Interface: "utun233",
+	}, ctx.Err()
+}
+
+func setupDualTunnelCoordinator(t *testing.T) (*Coordinator, *reconnectFakeProvider, *reconnectFakeProvider, *eventLog) {
+	t.Helper()
+	log := &eventLog{}
+	oc := newReconnectFakeProvider(ProviderOpenConnect, log)
+	eg := newReconnectFakeProvider(ProviderAmneziaAWG, log)
+	specs := map[string]MemberSpec{
+		"corp-overlay/outside": {Selector: "corp-overlay/outside", Server: "corp-overlay", Profile: "outside", Kind: ProviderOpenConnect, Role: "overlay"},
+		"egress-us/primary":    {Selector: "egress-us/primary", Server: "egress-us", Profile: "primary", Kind: ProviderAmneziaAWG, Role: "egress"},
+	}
+	coord := NewCoordinator(CoordinatorOptions{
+		Providers: map[ProviderKind]TunnelProvider{
+			ProviderOpenConnect: oc,
+			ProviderAmneziaAWG:  eg,
+		},
+		Resolve: func(_ context.Context, sel string) (MemberSpec, error) {
+			if s, ok := specs[sel]; ok {
+				return s, nil
+			}
+			for _, s := range specs {
+				if s.Server == sel {
+					return s, nil
+				}
+			}
+			return MemberSpec{}, fmt.Errorf("unknown selector %q", sel)
+		},
+		Configured: []MemberSpec{specs["corp-overlay/outside"], specs["egress-us/primary"]},
+		StatePath:  filepath.Join(t.TempDir(), "active-stack.json"),
+	})
+	if _, err := coord.StartStack(context.Background(), []string{"corp-overlay/outside", "egress-us/primary"}, StartStackOptions{}); err != nil {
+		t.Fatalf("StartStack() error: %v", err)
+	}
+	// Clear initial startup events so tests assert purely reconnect behavior.
+	log.mu.Lock()
+	log.events = nil
+	log.mu.Unlock()
+	return coord, oc, eg, log
+}
+
+func TestReconnectMemberPreservesHealthySiblingAndHandlesFragmentDrift(t *testing.T) {
+	t.Parallel()
+
+	t.Run("egress drop reconnects only egress leaving overlay untouched", func(t *testing.T) {
+		coord, oc, eg, log := setupDualTunnelCoordinator(t)
+		// Simulate egress crash
+		eg.mu.Lock()
+		eg.active["egress-us"] = false
+		eg.statusText["egress-us"] = "inactive"
+		eg.mu.Unlock()
+
+		report, err := coord.ReconnectMember(context.Background(), "egress-us/primary", ReconnectOptions{RequireTracked: true})
+		if err != nil {
+			t.Fatalf("ReconnectMember(egress) error: %v", err)
+		}
+		if report.Verdict != VerdictAdmit || report.State != StateActive {
+			t.Fatalf("unexpected report: %+v", report)
+		}
+		events := log.all()
+		if slices.Contains(events, "stop:corp-overlay/outside") || slices.Contains(events, "start:corp-overlay/outside") {
+			t.Fatalf("healthy overlay sibling was disturbed during egress reconnect: %v", events)
+		}
+		if !slices.Contains(events, "start:egress-us/primary") {
+			t.Fatalf("expected egress start, got %v", events)
+		}
+		oc.mu.Lock()
+		ocUp := oc.active["corp-overlay"]
+		oc.mu.Unlock()
+		if !ocUp {
+			t.Fatal("overlay sibling should remain active")
+		}
+	})
+
+	t.Run("overlay drop with unchanged fragments reconnects overlay without restarting egress and triggers WebKit callback", func(t *testing.T) {
+		coord, oc, _, log := setupDualTunnelCoordinator(t)
+		oc.mu.Lock()
+		oc.active["corp-overlay"] = false
+		oc.statusText["corp-overlay"] = "inactive"
+		oc.mu.Unlock()
+
+		overlayCallbackCount := 0
+		report, err := coord.ReconnectMember(context.Background(), "corp-overlay/outside", ReconnectOptions{
+			RequireTracked: true,
+			OnOverlayReconnected: func(m MemberState) {
+				overlayCallbackCount++
+			},
+		})
+		if err != nil {
+			t.Fatalf("ReconnectMember(overlay) error: %v", err)
+		}
+		if report.Verdict != VerdictAdmit || overlayCallbackCount != 1 {
+			t.Fatalf("report=%+v callbackCount=%d", report, overlayCallbackCount)
+		}
+		events := log.all()
+		if slices.Contains(events, "stop:egress-us/primary") || slices.Contains(events, "reconcile:egress-us/primary") {
+			t.Fatalf("healthy egress sibling should NOT be restarted when overlay fragments are unchanged: %v", events)
+		}
+		if !slices.Contains(events, "start:corp-overlay/outside") {
+			t.Fatalf("expected overlay start, got %v", events)
+		}
+	})
+
+	t.Run("overlay drop with changed interface reconciles surviving egress", func(t *testing.T) {
+		coord, oc, _, log := setupDualTunnelCoordinator(t)
+		oc.mu.Lock()
+		oc.active["corp-overlay"] = false
+		oc.statusText["corp-overlay"] = "inactive"
+		oc.mu.Unlock()
+
+		// Wrap Prepare/Start effect: change overlay interface right after start via a custom fragment change.
+		// Simulate new utun assigned on reconnect by mutating overlayIface after capture:
+		// To trigger fragment mismatch cleanly, change overlayDNS right before reconnect succeeds by wrapping provider.
+		// Even simpler: simulate degraded overlay whose previous fragments had 10.100.0.53 and after start DNS changed.
+		coord.providers[ProviderOpenConnect] = &overlayMutatingProvider{reconnectFakeProvider: oc, newDNS: []string{"10.100.0.99"}}
+
+		_, err := coord.ReconnectMember(context.Background(), "corp-overlay/outside", ReconnectOptions{RequireTracked: true})
+		if err != nil {
+			t.Fatalf("ReconnectMember(overlay fragment drift) error: %v", err)
+		}
+		events := log.all()
+		if !slices.Contains(events, "reconcile:egress-us/primary") {
+			t.Fatalf("expected surviving egress reconcile when overlay DNS changed, got %v", events)
+		}
+	})
+
+	t.Run("explicit Down cancels tracking so ReconnectMember never resurrects stopped tunnel", func(t *testing.T) {
+		coord, oc, _, log := setupDualTunnelCoordinator(t)
+		// Drop overlay, then explicitly run Down while overlay is inactive/backing off
+		oc.mu.Lock()
+		oc.active["corp-overlay"] = false
+		oc.statusText["corp-overlay"] = "inactive"
+		oc.mu.Unlock()
+
+		if _, err := coord.Down(context.Background(), "corp-overlay/outside", DownOptions{}); err != nil {
+			t.Fatalf("Down() error: %v", err)
+		}
+		report, err := coord.ReconnectMember(context.Background(), "corp-overlay/outside", ReconnectOptions{RequireTracked: true})
+		if err != nil {
+			t.Fatalf("ReconnectMember(untracked) error: %v", err)
+		}
+		if report.Verdict != VerdictClose {
+			t.Fatalf("expected VerdictClose for intentionally stopped tunnel, got %+v", report)
+		}
+		if slices.Contains(log.all(), "start:corp-overlay/outside") {
+			t.Fatalf("intentionally stopped tunnel was resurrected: %v", log.all())
+		}
+	})
+}
+
+type overlayMutatingProvider struct {
+	*reconnectFakeProvider
+	newDNS []string
+}
+
+func (p *overlayMutatingProvider) Start(ctx context.Context, m PreparedMember, r RoutingFragment, d DNSFragment) (MemberState, error) {
+	st, err := p.reconnectFakeProvider.Start(ctx, m, r, d)
+	if err == nil {
+		p.mu.Lock()
+		p.overlayDNS = append([]string(nil), p.newDNS...)
+		p.mu.Unlock()
+	}
+	return st, err
+}
+
+func TestMonitorPerTunnelToggleBackoffStabilityAndLogDetection(t *testing.T) {
+	t.Parallel()
+
+	coord, oc, eg, log := setupDualTunnelCoordinator(t)
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	statePath := filepath.Join(t.TempDir(), "watchdog-state.json")
+
+	// Prepare log file for OpenConnect DTLS/session termination detection
+	ocLogPath := filepath.Join(t.TempDir(), "oc.log")
+	if err := os.WriteFile(ocLogPath, []byte("Connected as 10.100.0.10\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oc.mu.Lock()
+	oc.logPaths["corp-overlay"] = ocLogPath
+	oc.mu.Unlock()
+
+	autoToggles := map[string]bool{
+		"corp-overlay/outside": true,
+		"egress-us/primary":    false, // disabled initially!
+	}
+
+	var logBuf bytes.Buffer
+	mon := NewMonitor(MonitorOptions{
+		Coordinator: coord,
+		StatePath:   statePath,
+		Log:         &logBuf,
+		Now:         func() time.Time { return now },
+		Jitter:      func(base, minD, maxD time.Duration) time.Duration { return base }, // deterministic backoff
+		Policy: func() MonitorPolicy {
+			return MonitorPolicy{
+				CheckInterval:    5 * time.Second,
+				InitialBackoff:   2 * time.Second,
+				MaxBackoff:       10 * time.Second,
+				FailureThreshold: 2,
+				StableResetAfter: 60 * time.Second,
+			}
+		},
+		IsAutoReconnectEnabled: func(sel string) bool { return autoToggles[sel] },
+	})
+
+	// 1. Initial healthy pass
+	idle, err := mon.CheckOnce(context.Background())
+	if err != nil || idle {
+		t.Fatalf("CheckOnce(healthy) idle=%t err=%v", idle, err)
+	}
+
+	// 2. Drop BOTH tunnels; ONLY corp-overlay (auto_reconnect=true) should attempt reconnect!
+	// Also simulate 2 consecutive failures before success to test bounded exponential backoff: 2s -> 4s -> success.
+	oc.mu.Lock()
+	oc.active["corp-overlay"] = false
+	oc.statusText["corp-overlay"] = "inactive"
+	oc.failStarts["corp-overlay"] = 2
+	oc.mu.Unlock()
+	eg.mu.Lock()
+	eg.active["egress-us"] = false
+	eg.statusText["egress-us"] = "inactive"
+	eg.mu.Unlock()
+
+	// Attempt 1 fails -> backoff 2s
+	now = now.Add(5 * time.Second)
+	if _, err := mon.CheckOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	snap := mon.Snapshot()
+	var ocSnap, egSnap MemberMonitorStatus
+	for _, m := range snap.Members {
+		if m.Server == "corp-overlay" {
+			ocSnap = m
+		} else {
+			egSnap = m
+		}
+	}
+	if ocSnap.ReconnectAttempts != 1 || ocSnap.CurrentBackoff != "2s" {
+		t.Fatalf("attempt 1 unexpected ocSnap: %+v", ocSnap)
+	}
+	if egSnap.ReconnectAttempts != 0 || egSnap.AutoReconnect {
+		t.Fatalf("disabled tunnel egress-us must NOT attempt reconnect: %+v", egSnap)
+	}
+
+	// 1s later (< 2s backoff) -> must NOT retry yet
+	now = now.Add(1 * time.Second)
+	if _, err := mon.CheckOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := mon.members["corp-overlay"].ReconnectAttempts; got != 1 {
+		t.Fatalf("retried before backoff elapsed: attempts=%d", got)
+	}
+
+	// +2s later (>= 2s backoff) -> attempt 2 fails -> backoff doubles to 4s
+	now = now.Add(2 * time.Second)
+	if _, err := mon.CheckOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := mon.members["corp-overlay"]; got.ReconnectAttempts != 2 || got.CurrentBackoff != "4s" {
+		t.Fatalf("attempt 2 unexpected backoff: %+v", got)
+	}
+
+	// +4s later -> attempt 3 succeeds!
+	now = now.Add(4 * time.Second)
+	if _, err := mon.CheckOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := mon.members["corp-overlay"]; !got.Healthy || got.ReconnectAttempts != 3 || got.ReconnectSuccesses != 1 {
+		t.Fatalf("attempt 3 should have succeeded: %+v", got)
+	}
+
+	// 3. Stability window resets backoff after 60s continuous health
+	now = now.Add(65 * time.Second)
+	if _, err := mon.CheckOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := mon.members["corp-overlay"]; got.CurrentBackoff != "" {
+		t.Fatalf("expected backoff reset after stable window, got %q", got.CurrentBackoff)
+	}
+
+	// 4. Protocol log death detection: OpenConnect writes "Session terminated by server" while PID still alive!
+	f, err := os.OpenFile(ocLogPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("Session terminated by server; exiting.\n")
+	_ = f.Close()
+
+	now = now.Add(5 * time.Second)
+	if _, err := mon.CheckOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := mon.members["corp-overlay"]; got.ReconnectSuccesses != 2 {
+		t.Fatalf("expected OpenConnect fatal log line to trigger immediate reconnect (successes=2), got %+v", got)
+	}
+
+	// 5. Dynamically enable auto_reconnect on egress-us -> egress-us recovers on next tick!
+	autoToggles["egress-us/primary"] = true
+	now = now.Add(5 * time.Second)
+	if _, err := mon.CheckOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := mon.members["egress-us"]; !got.Healthy || got.ReconnectSuccesses != 1 {
+		t.Fatalf("expected dynamically enabled egress-us to reconnect, got %+v", got)
+	}
+
+	// Verify atomic 0600 snapshot file on disk
+	info, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatalf("stat watchdog snapshot: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("watchdog snapshot mode = %o, want 0600", info.Mode().Perm())
+	}
+	diskSnap, err := ReadWatchdogSnapshot(statePath)
+	if err != nil || len(diskSnap.Members) != 2 {
+		t.Fatalf("ReadWatchdogSnapshot = %+v, err=%v", diskSnap, err)
+	}
+	_ = log
+}
+
+func TestMonitorRaceAndLogTruncationSafety(t *testing.T) {
+	t.Parallel()
+
+	// 1. ScanAppendedLog: initial attach at EOF ignores old fatal lines;
+	//    truncation (logtail ring-buffer trim) resets to EOF without rewinding.
+	logPath := filepath.Join(t.TempDir(), "session.log")
+	initial := "old fatal: Session terminated by server\nhealthy line\n"
+	if err := os.WriteFile(logPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var sess string
+	var off int64
+	if got := ScanAppendedLog(logPath, "sess-1", &sess, &off); got != "" {
+		t.Fatalf("initial attach must seek to EOF and ignore old lines, got %q", got)
+	}
+	if off != int64(len(initial)) {
+		t.Fatalf("offset = %d, want %d", off, len(initial))
+	}
+	// Simulate logtail truncating/replacing the file with shorter historical content (including old error)
+	if err := os.WriteFile(logPath, []byte("Session terminated by server\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ScanAppendedLog(logPath, "sess-1", &sess, &off); got != "" {
+		t.Fatalf("truncation must NOT rewind and rescan historical lines, got %q", got)
+	}
+	// Appending a genuinely new error line after truncation MUST be detected
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("BYE packet received\n")
+	_ = f.Close()
+	if got := ScanAppendedLog(logPath, "sess-1", &sess, &off); got == "" || !bytes.Contains([]byte(got), []byte("bye packet received")) {
+		t.Fatalf("expected newly appended error after truncation, got %q", got)
+	}
+
+	// 2. Concurrent CheckOnce + Snapshot goroutines must be 100% race-free under -race.
+	coord, _, _, _ := setupDualTunnelCoordinator(t)
+	var logBuf bytes.Buffer
+	mon := NewMonitor(MonitorOptions{
+		Coordinator:            coord,
+		StatePath:              filepath.Join(t.TempDir(), "watchdog-state.json"),
+		Log:                    &logBuf,
+		IsAutoReconnectEnabled: func(string) bool { return true },
+	})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 15 {
+				_, _ = mon.CheckOnce(context.Background())
+			}
+		}()
+	}
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 30 {
+				_ = mon.Snapshot()
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestReconnectStaleCleanupDownSiblingPreservationAndGatewayRotation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("stale crashed egress runs Stop cleanup before Start", func(t *testing.T) {
+		coord, _, eg, log := setupDualTunnelCoordinator(t)
+		eg.mu.Lock()
+		eg.active["egress-us"] = false
+		eg.statusText["egress-us"] = "stale"
+		eg.mu.Unlock()
+
+		if _, err := coord.ReconnectMember(context.Background(), "egress-us/primary", ReconnectOptions{RequireTracked: true}); err != nil {
+			t.Fatalf("ReconnectMember(stale egress) error: %v", err)
+		}
+		events := log.all()
+		stopIdx := slices.Index(events, "stop:egress-us/primary")
+		startIdx := slices.Index(events, "start:egress-us/primary")
+		if stopIdx < 0 || startIdx < 0 || stopIdx > startIdx {
+			t.Fatalf("expected stop before start for stale egress cleanup, got %v", events)
+		}
+	})
+
+	t.Run("Down on sibling B preserves backing-off inactive sibling A in active-stack.json", func(t *testing.T) {
+		coord, oc, _, _ := setupDualTunnelCoordinator(t)
+		// Drop overlay A (simulating outage while backing off)
+		oc.mu.Lock()
+		oc.active["corp-overlay"] = false
+		oc.statusText["corp-overlay"] = "inactive"
+		oc.mu.Unlock()
+
+		// Operator explicitly stops sibling B (egress)
+		if _, err := coord.Down(context.Background(), "egress-us/primary", DownOptions{}); err != nil {
+			t.Fatalf("Down(egress) error: %v", err)
+		}
+		tracked, err := coord.TrackedMembers(context.Background())
+		if err != nil {
+			t.Fatalf("TrackedMembers() error: %v", err)
+		}
+		if len(tracked) != 1 || tracked[0].Spec.Server != "corp-overlay" {
+			t.Fatalf("expected inactive sibling corp-overlay to remain tracked after Down(egress), got %+v", tracked)
+		}
+	})
+
+	t.Run("overlay gateway rotation pre-reconciles surviving egress before starting overlay", func(t *testing.T) {
+		coord, oc, _, log := setupDualTunnelCoordinator(t)
+		oc.mu.Lock()
+		oc.active["corp-overlay"] = false
+		oc.statusText["corp-overlay"] = "inactive"
+		// New gateway IP rotated to 203.0.113.99/32 (not in prior excludes [10.100.0.0/16, 203.0.113.1/32])
+		oc.prepareGateway = []string{"203.0.113.99/32"}
+		oc.mu.Unlock()
+
+		if _, err := coord.ReconnectMember(context.Background(), "corp-overlay/outside", ReconnectOptions{RequireTracked: true}); err != nil {
+			t.Fatalf("ReconnectMember(overlay gateway rotation) error: %v", err)
+		}
+		events := log.all()
+		recIdx := slices.Index(events, "reconcile:egress-us/primary")
+		startIdx := slices.Index(events, "start:corp-overlay/outside")
+		if recIdx < 0 || startIdx < 0 || recIdx > startIdx {
+			t.Fatalf("expected Order-B egress pre-reconcile BEFORE overlay start on gateway rotation, got %v", events)
+		}
+	})
+}
+
+func TestMonitorFlappingBackoffAndUntrackedVerdictClose(t *testing.T) {
+	t.Parallel()
+
+	coord, oc, _, _ := setupDualTunnelCoordinator(t)
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	mon := NewMonitor(MonitorOptions{
+		Coordinator: coord,
+		Now:         func() time.Time { return now },
+		Jitter:      func(base, minD, maxD time.Duration) time.Duration { return base },
+		Policy: func() MonitorPolicy {
+			return MonitorPolicy{
+				CheckInterval:    5 * time.Second,
+				InitialBackoff:   2 * time.Second,
+				MaxBackoff:       16 * time.Second,
+				FailureThreshold: 2,
+				StableResetAfter: 60 * time.Second,
+			}
+		},
+		IsAutoReconnectEnabled: func(sel string) bool { return sel == "corp-overlay/outside" },
+	})
+
+	// Initial healthy pass
+	if _, err := mon.CheckOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Drop overlay -> immediate reconnect succeeds
+	oc.mu.Lock()
+	oc.active["corp-overlay"] = false
+	oc.statusText["corp-overlay"] = "inactive"
+	oc.mu.Unlock()
+	now = now.Add(5 * time.Second)
+	if _, err := mon.CheckOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := mon.members["corp-overlay"]; got.ReconnectSuccesses != 1 {
+		t.Fatalf("expected 1 reconnect success, got %+v", got)
+	}
+
+	// Flapping drop 5s later (< 60s StableResetAfter): MUST apply exponential backoff instead of immediate retry!
+	oc.mu.Lock()
+	oc.active["corp-overlay"] = false
+	oc.statusText["corp-overlay"] = "inactive"
+	oc.mu.Unlock()
+	now = now.Add(5 * time.Second)
+	if _, err := mon.CheckOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := mon.members["corp-overlay"]; got.ReconnectAttempts != 1 || got.CurrentBackoff != "2s" || got.NextRetryAt.IsZero() {
+		t.Fatalf("expected flapping drop to defer with 2s backoff instead of storming, got %+v", got)
+	}
+
+	// Untracked VerdictClose during reconnect MUST NOT increment ReconnectSuccesses.
+	var closedCoord untrackedStubCoordinator
+	mon2 := NewMonitor(MonitorOptions{
+		Coordinator:            &closedCoord,
+		Now:                    func() time.Time { return now },
+		IsAutoReconnectEnabled: func(string) bool { return true },
+	})
+	if _, err := mon2.CheckOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	snap := mon2.Snapshot()
+	if len(snap.Members) != 0 {
+		t.Fatalf("expected untracked VerdictClose member to be pruned, got %+v", snap.Members)
+	}
+}
+
+type untrackedStubCoordinator struct{}
+
+func (u *untrackedStubCoordinator) TrackedMembers(context.Context) ([]MemberState, error) {
+	return []MemberState{
+		{
+			Spec:   MemberSpec{Selector: "corp-overlay/outside", Server: "corp-overlay", Profile: "outside", Kind: ProviderOpenConnect, Role: "overlay"},
+			Active: false,
+			Status: "inactive",
+		},
+	}, nil
+}
+
+func (u *untrackedStubCoordinator) ReconnectMember(context.Context, string, ReconnectOptions) (StackReport, error) {
+	return StackReport{Verdict: VerdictClose, State: StateIdle}, nil
+}

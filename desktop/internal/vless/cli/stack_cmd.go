@@ -111,8 +111,13 @@ func (a *App) buildStackCoordinator(cfg config.ProjectConfig, path string, refre
 					return stack.MemberState{}, err
 				}
 				live, err := stackTUNStatus(ctx, effective, spec)
-				if err != nil || !live.Active {
+				if err != nil {
 					return live, err
+				}
+				// Also run stopCurrentSessionFunc on stale crashed records so
+				// restoreSystemDNSHandoff runs before restart (preserving DHCP DNS).
+				if !live.Active && live.Status != "stale" && live.SessionID == "" && live.PID == 0 {
+					return live, nil
 				}
 				current, state, err := stopCurrentSessionFunc(effective.CacheDir, effective.LaunchOrDefault(), force, timeout)
 				m := stackTUNState(spec, current, state, err != nil)
@@ -394,6 +399,13 @@ func (a *App) maybeStackStart(args []string) (bool, int) {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	report, err := coordinator.StartStack(ctx, positions, stack.StartStackOptions{Refresh: *refresh})
+	if err == nil && anyMemberAutoReconnect(cfg, report.Members) {
+		if resolvedPath, rerr := config.ResolveLoadPath(*path); rerr == nil {
+			if _, _, werr := ensureWatchdogRunningFunc(cfg, resolvedPath, false); werr != nil {
+				fmt.Fprintf(a.stderr, "warning: could not start auto_reconnect watchdog: %v\n", werr)
+			}
+		}
+	}
 	return true, a.printStackResult("start", report, err)
 }
 func (a *App) runStackMember(command string, args []string) int {
@@ -434,8 +446,18 @@ func (a *App) runStackMember(command string, args []string) int {
 	var report stack.StackReport
 	if command == "up" {
 		report, err = coordinator.Up(ctx, fs.Arg(0), stack.UpOptions{Refresh: *refresh, Replace: *replace, Timeout: *timeout})
+		if err == nil && anyMemberAutoReconnect(cfg, report.Members) {
+			if resolvedPath, rerr := config.ResolveLoadPath(*path); rerr == nil {
+				if _, _, werr := ensureWatchdogRunningFunc(cfg, resolvedPath, false); werr != nil {
+					fmt.Fprintf(a.stderr, "warning: could not start auto_reconnect watchdog: %v\n", werr)
+				}
+			}
+		}
 	} else {
 		report, err = coordinator.Down(ctx, fs.Arg(0), stack.DownOptions{Force: *force, Timeout: *timeout})
+		if err == nil && !anyMemberAutoReconnect(cfg, report.Members) {
+			_, _ = stopWatchdogFunc(cfg)
+		}
 	}
 	return a.printStackResult(command, report, err)
 }
@@ -521,7 +543,11 @@ func (a *App) maybeStackStop(path, server string, args []string, force bool, tim
 	var report stack.StackReport
 	if selected != "" {
 		report, err = coordinator.Down(ctx, selected, stack.DownOptions{Force: force, Timeout: timeout})
+		if err == nil && !anyMemberAutoReconnect(cfg, report.Members) {
+			_, _ = stopWatchdogFunc(cfg)
+		}
 	} else {
+		_, _ = stopWatchdogFunc(cfg)
 		report, err = coordinator.StopStack(ctx, stack.DownOptions{Force: force, Timeout: timeout})
 	}
 	if err != nil {
@@ -720,8 +746,14 @@ func (a *App) maybeStackStatus(path, server, profile string, args []string) (boo
 		if m.PAC != "" {
 			extra = "  pac=" + m.PAC
 		}
+		if autoOn, _, _, aerr := cfg.AutoReconnectFor(stack.CanonicalMemberSelector(m.Spec)); aerr == nil && autoOn {
+			extra += "  auto_reconnect=on"
+		}
 		fmt.Fprintf(a.stdout, "  %s [%-7s] %-22s %-9s iface=%-8s pid=%-6d kind=%s%s\n",
 			bullet, m.Spec.Role, m.Spec.Selector, m.Status, iface, m.PID, m.Spec.Kind, extra)
+	}
+	if rec, alive := readWatchdogProcessStatus(cfg.CacheDir); alive && rec != nil {
+		fmt.Fprintf(a.stdout, "watchdog: running (pid=%d)\n", rec.PID)
 	}
 	return true, 0
 }

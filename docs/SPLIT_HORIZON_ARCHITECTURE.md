@@ -14,7 +14,7 @@ Modern workstation networking frequently requires two VPN planes to coexist simu
 2. **Corporate Overlay Tunnel (split-include, e.g. OpenConnect):** Provides reachability to internal enterprise networks (`corp.example`, private RFC 1918 ranges) via a separate `utun` interface and internal DNS resolver.
 3. **Regional Direct Bypass:** Routes regional latency-sensitive or geo-restricted destinations (such as local banking portals or domestic CDNs) directly over the physical interface (`en0`) so they see the host's native IP and matching regional DNS answers.
 
-TunWave enforces five non-negotiable architectural invariants:
+TunWave enforces six non-negotiable architectural invariants:
 
 | Invariant | Guarantee | Enforcement Point |
 | --- | --- | --- |
@@ -23,6 +23,7 @@ TunWave enforces five non-negotiable architectural invariants:
 | **Fail-Closed Service Guards** | Guarded services (via `fail_closed.services` / `fail_closed.rules`) are blocked at both the macOS PF layer (when the tunnel drops) and inside `sing-box` (when an active tunnel is outside `allowed_tunnels` or a `when` guard rejects it). | `vpn-core` PF anchor watchdog + `singbox` `guard-block` reject rules |
 | **Zero Kernel/TUN Feedback Loops** | Upstream proxy server IPs, direct DNS server IP, overlay DNS/CIDRs, explicit `routing.routes`, and sidecar processes (`openconnect`, `xray`, `tun-wave`/`vless-tun` AWG proxy, `routing.direct_process_names`) never re-enter the egress TUN. | Kernel `tun.route_exclude_address` + userspace `process_name` / `upstream-direct` rules |
 | **Reference-Free Single Source of Truth (SSOT)** | Both `tun-wave` and `tun-wave-configurator` read and atomically mutate the same `config.json` with strict schema/DSL validation and `sing-box` render conformance before touching disk. | `config.ResolveLoadPath()`, `executeConfigMutation()` atomic pipeline |
+| **Per-Tunnel Sibling-Safe Auto-Reconnect** | Each tunnel independently opts into health monitoring via `auto_reconnect: true` (profile -> server -> root -> `false`). Failed tunnels recover with bounded exponential backoff without tearing down healthy sibling tunnels and without resurrecting explicitly stopped tunnels. | `stack.Coordinator.ReconnectMember()`, `stack.Monitor`, `tun-wave watchdog` |
 
 ---
 
@@ -156,11 +157,30 @@ Because the resolver's IP is excluded in the macOS kernel routing table, packets
 
 When a tunnel starts, switches profiles, or reconnects on macOS while Safari or WebKit apps are open, macOS's stateless XPC networking daemon (`com.apple.WebKit.Networking`) can retain wedged in-flight socket pools or stalled `CachedCSSStyleSheet` / HTTP/3 connections opened before DNS handoff completed, causing browser tabs to spin indefinitely even though `curl` and CLI tools work cleanly.
 
-Setting `dns.flush_webkit_networking: true` (default `false`; configurable via `tun-wave config dns webkit-flush set true` or `dns.webkit_flush.set`) triggers a best-effort macOS flush immediately after `dns_handoff_apply_ok` on every tunnel start and reconnect:
+Setting `dns.flush_webkit_networking: true` (default `false`; configurable via `tun-wave config dns webkit-flush set true` or `dns.webkit_flush.set`) triggers a best-effort macOS flush immediately after `dns_handoff_apply_ok` on every tunnel start and reconnect (as well as after sibling-preserving overlay reconnects):
 
 1. Flushes the macOS DNS cache (`dscacheutil -flushcache` and `killall -HUP mDNSResponder`, best-effort).
 2. Restarts the stateless WebKit networking XPC service (`killall -9 com.apple.WebKit.Networking`), which Safari respawns transparently in `<50ms` with a clean socket pool without closing or losing any open tabs.
 3. Emits `[info] webkit_networking_flush_ok` to the session log. Non-zero exit codes (for example when Safari is not running) never abort tunnel startup.
+
+### 3.6 Per-Tunnel Auto-Reconnect & Sibling-Safe Health Supervision
+
+Long-running dual-tunnel workstations regularly experience sleep/wake transitions, corporate gateway idle timeouts, DTLS/CSTP dead-peer disconnects, or upstream WireGuard/VLESS handshake drops. TunWave provides opt-in, **per-tunnel** auto-reconnect controlled declaratively via `auto_reconnect: true|false` on each server (`servers.<name>.auto_reconnect`) or profile (`servers.<name>.profiles.<profile>.auto_reconnect`), with optional global tuning in `auto_reconnect_policy`.
+
+1. **Per-Tunnel Health Signals (`stack.Monitor` + `tun-wave watchdog`):**
+   - **Process & Sidecar Liveness:** Verifies the main tunnel PID (`openconnect` or `sing-box`) and every recorded sidecar PID (`xray` / `_awg-proxy`) match recorded process identity (`processidentity.Matches`); confirmed process death or PID reuse triggers immediate recovery.
+   - **Interface & Loopback Reachability:** Confirms the assigned `utun` interface is present, has `FlagUp` set, and holds a non-link-local IPv4 address; for sidecar engines (`amnezia-awg`, `xray`, inspected via runtime session engine or config), verifies the loopback SOCKS5 listener responds to a short context-bounded TCP dial.
+   - **Cursor-Tracked Session & Sidecar Log Inspection:** Attaches at EOF on initial startup and tracks offsets without rewinding across `logtail` ring-buffer truncations, scanning only newly appended bytes for fatal disconnect or sustained degraded signatures (OpenConnect `Session terminated by server`, `Cookie was rejected`, `CSTP Dead Peer Detection detected dead peer`, `error reading from ssl`; egress `outbound/vless: connection reset`; sidecar `awg-proxy device error`, `awg proxy failed`).
+2. **Sibling Tunnel Isolation & Stale Cleanup (`stack.Coordinator.ReconnectMember`):**
+   - **Stale Session Cleanup:** Before restarting a crashed or degraded target, cleans up only that target's stale session (running `restoreSystemDNSHandoff` for crashed `sing-box` so DHCP DNS restore metadata is never clobbered, and cleaning orphaned OpenConnect resolver state).
+   - **Egress drop (overlay healthy):** Stops/cleans only the failed egress tunnel, reads live fragments from the healthy overlay sibling, and restarts only the egress tunnel (`dns_handoff` + optional `dns.flush_webkit_networking`). The corporate overlay tunnel stays up uninterrupted.
+   - **Overlay drop (egress healthy):** Stops/cleans only the failed overlay tunnel and checks whether all resolved gateway IPs are already excluded on the surviving egress (pre-reconciling via Order B only if gateway IPs rotated or prior fragments were absent). Once the overlay reconnects, if its live fragments (`utun` interface, corporate routes, and DNS nameservers) are unchanged, the egress tunnel is **never restarted** and `dns.flush_webkit_networking` runs directly (appending with `maxLines=0` so OpenConnect's live log inode is never unlinked); only if live overlay fragments changed does the coordinator reconcile the surviving egress tunnel.
+3. **Bounded Exponential Backoff, Flapping Throttle & Stability Reset:**
+   - Each tunnel maintains an independent failure counter and backoff timer (`initial_backoff` default `2s`, doubling up to `max_backoff` default `60s`, with bounded ±15% jitter to prevent simultaneous thundering-herd retries after wake).
+   - If a freshly reconnected tunnel drops again before completing `stable_reset_after` (default `60s`), backoff escalates immediately to throttle flapping links; backoff resets to `0` only after continuous health across `stable_reset_after`.
+4. **Intentional Stop Invariant & Live Config Reload:**
+   - Explicit `tun-wave down <selector>` removes only the requested tunnel from `active-stack.json` (preserving any other active or currently backing-off sibling) and stops the singleton watchdog only when zero remaining tracked tunnels have `auto_reconnect: true`. Full `tun-wave stop` stops the watchdog before stopping sessions so intentionally stopped tunnels are never resurrected.
+   - Toggling `auto_reconnect` via `tun-wave config tunnel auto-reconnect set <selector> <true|false>` updates `config.json` atomically without forcing a data-plane restart (starting the watchdog if tracked tunnels now want it unless `--no-apply` is passed). The watchdog reloads `config.json` on every check tick and before every reconnect so live config edits are always honored.
 
 ---
 
@@ -342,6 +362,30 @@ Both `tun-wave` and `tun-wave-configurator` (a symlink to the same binary that d
       }
     ]
   },
+  "auto_reconnect_policy": {
+    "check_interval": "5s",
+    "initial_backoff": "2s",
+    "max_backoff": "60s",
+    "failure_threshold": 2,
+    "stable_reset_after": "60s"
+  },
+  "servers": {
+    "corp-overlay": {
+      "source": { "mode": "openconnect" },
+      "engine": { "type": "openconnect" },
+      "openconnect": { "server_url": "https://vpn.corp.example" },
+      "profiles": {
+        "outside": { "auto_reconnect": true }
+      }
+    },
+    "egress-us": {
+      "source": { "mode": "amnezia" },
+      "engine": { "type": "sing-box" },
+      "profiles": {
+        "primary": { "auto_reconnect": true }
+      }
+    }
+  },
   "fail_closed": {
     "enabled": true,
     "rules": [
@@ -362,6 +406,7 @@ Both `tun-wave` and `tun-wave-configurator` (a symlink to the same binary that d
 | **Discovery & Validation** | `guide [--with-status]`, `schema`, `validate [--strict]`, `preview [--json]` | `config.get`, `tunnels.list` |
 | **DNS Controls** | `dns get [--json]`, `dns direct set [--address ip] [--port n] [--type udp\|tcp] [--route-exclude-cidr cidr] [--clear-route-exclude]`, `dns proxy set [--address ip] [--port n] [--type tls\|tcp\|udp\|auto] [--tls-server-name name]`, `dns strategy set <prefer_ipv4\|ipv4_only\|ipv6_only\|prefer_ipv6\|auto>`, `dns webkit-flush set <true\|false>` | Query: `dns.get`<br/>Mutate: `dns.direct.set`, `dns.proxy.set`, `dns.strategy.set`, `dns.webkit_flush.set` |
 | **TUN & Process Controls** | `tun get [--json]`, `tun set [--mtu n] [--stack system\|gvisor\|mixed\|auto] [--fallback-address cidr]`, `tun exclude list\|add\|remove <cidr...>` | Query: `tun.get`<br/>Mutate: `tun.set`, `tun.exclude.add`, `tun.exclude.remove`, `routing.processes.set` |
+| **Per-Tunnel Auto-Reconnect & Watchdog** | `tunnel list`, `tunnel get [selector]`, `tunnel auto-reconnect set <selector> <true\|false>`, `tunnel set <selector> --auto-reconnect <true\|false>`; runtime: `tun-wave watchdog status\|start\|stop\|run` | Query: `tunnels.list`, `tunnel.get`<br/>Mutate: `tunnels.auto_reconnect.set` |
 | **DSL Rules, Catalog & Guards** | `rule list\|upsert\|delete\|eval`, `eval <host> [--ip ip] [--tunnel id]`, `catalog list\|upsert\|delete`, `guard list\|upsert\|delete` | Query: `rules.list`, `rules.eval`, `catalog.list`, `guards.list`<br/>Mutate: `rules.upsert`, `rules.delete`, `catalog.upsert`, `catalog.delete`, `guards.upsert`, `guards.delete` |
 | **Atomic Batches** | `mutate '<json>'`, `batch '<json>'` (supports `--dry-run`, `--no-apply`, `--json`, `-` stdin) | `tx.batch` (arbitrary ordered array of ops applied transactionally) |
 
@@ -381,7 +426,7 @@ Every mutation through `tun-wave config` executes six ordered stages; any refusa
    - Render synthetic sing-box configs across every server/profile/backend & verify both
      vpncore.ValidateSingBoxConfig (OS confinement) and singbox.ValidateDirectDNSContract (loop-free oracle)
 5. Stop here if --dry-run; otherwise write atomically (temp file + chmod 0600 + fsync + rename)
-6. Hot-apply via `tun-wave reconcile` unless --no-apply
+6. Hot-apply via `tun-wave reconcile` unless `--no-apply` or control-plane-only mutation (`tunnels.auto_reconnect.set` skips data-plane restart and ensures the watchdog is running when tracked tunnels opt in)
 ```
 
 Deterministic machine-readable refusal codes returned on error:
@@ -389,7 +434,7 @@ Deterministic machine-readable refusal codes returned on error:
 - `refusal_invalid_dsl` — Syntax error, unknown predicate/operator, forbidden `dns.direct_resolver.type: "local"`, invalid IP/CIDR/port/MTU/stack/fallback, `/0` exclude, `route_exclude_cidr` not covering `dns.direct_resolver.address`, or any exclude covering `dns.proxy_resolver.address`.
 - `refusal_unknown_ref` — `ref("<id>")` references an undefined catalog entry.
 - `refusal_cycle_detected` — Cyclic `catalog` references (`a -> b -> a`).
-- `refusal_unknown_tunnel` — `inTunnel(...)` or `allowed_tunnels` names a tunnel not configured in `servers` (validated under `--strict` / mutations).
+- `refusal_unknown_tunnel` — `inTunnel(...)`, `allowed_tunnels`, `tunnel.get`, or `tunnels.auto_reconnect.set` names a tunnel not configured in `servers` (or an ambiguous shorthand).
 
 ---
 

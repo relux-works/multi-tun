@@ -1,0 +1,674 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"multi-tun/desktop/internal/processidentity"
+	"multi-tun/desktop/internal/stack"
+	"multi-tun/desktop/internal/vless/config"
+	"multi-tun/desktop/internal/vless/session"
+)
+
+const (
+	watchdogDaemonCommand = "_watchdog"
+	watchdogPIDFileName   = "watchdog-pid.json"
+	watchdogStateFileName = "watchdog-state.json"
+	watchdogLockFileName  = "watchdog.lock"
+	watchdogLogFileName   = "watchdog.log"
+)
+
+type watchdogProcessRecord struct {
+	PID          int       `json:"pid"`
+	ConfigPath   string    `json:"config_path,omitempty"`
+	ProcessComm  string    `json:"process_comm,omitempty"`
+	ProcessStart time.Time `json:"process_start,omitempty"`
+	StartedAt    time.Time `json:"started_at"`
+}
+
+// Injectable seams so CLI unit tests never spawn real background watchdogs or
+// probe host interfaces.
+var (
+	ensureWatchdogRunningFunc = ensureWatchdogRunning
+	stopWatchdogFunc          = stopWatchdog
+	watchdogDialContextFunc   = func(ctx context.Context, network, address string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, address)
+	}
+	watchdogInterfaceHealthFunc = checkInterfaceUpWithIPv4
+)
+
+func watchdogPIDPath(cacheDir string) string {
+	return filepath.Join(cacheDir, watchdogPIDFileName)
+}
+
+func watchdogStatePath(cacheDir string) string {
+	return filepath.Join(cacheDir, watchdogStateFileName)
+}
+
+func watchdogLockPath(cacheDir string) string {
+	return filepath.Join(cacheDir, watchdogLockFileName)
+}
+
+func watchdogLogPath(cacheDir string) string {
+	return filepath.Join(cacheDir, watchdogLogFileName)
+}
+
+// reloadingMonitorCoordinator reloads config.json on every TrackedMembers /
+// ReconnectMember call so live `tun-wave config` changes (routing rules, DNS,
+// TUN excludes, fail-closed guards, new servers/profiles) are never overwritten
+// by a stale config snapshot captured when the watchdog first started.
+type reloadingMonitorCoordinator struct {
+	app          *App
+	configPath   string
+	fallbackCfg  config.ProjectConfig
+	fallbackPath string
+}
+
+func (r *reloadingMonitorCoordinator) currentCoordinator() (*stack.Coordinator, error) {
+	cfg, err := loadConfig(r.configPath)
+	if err != nil {
+		cfg = r.fallbackCfg
+	}
+	return r.app.buildStackCoordinator(cfg, r.fallbackPath, false)
+}
+
+func (r *reloadingMonitorCoordinator) TrackedMembers(ctx context.Context) ([]stack.MemberState, error) {
+	coord, err := r.currentCoordinator()
+	if err != nil {
+		return nil, err
+	}
+	return coord.TrackedMembers(ctx)
+}
+
+func (r *reloadingMonitorCoordinator) ReconnectMember(ctx context.Context, selector string, opts stack.ReconnectOptions) (stack.StackReport, error) {
+	coord, err := r.currentCoordinator()
+	if err != nil {
+		return stack.StackReport{}, err
+	}
+	return coord.ReconnectMember(ctx, selector, opts)
+}
+
+func (a *App) runWatchdog(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintf(a.stderr, "usage: %s watchdog status|start|stop|run [--config path] [--json|--once|--interval duration]\n", a.programName)
+		return 2
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	rest := args[1:]
+	switch sub {
+	case "status":
+		fs := flag.NewFlagSet("watchdog status", flag.ContinueOnError)
+		fs.SetOutput(a.stderr)
+		configPath := fs.String("config", "", "Path to config file")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() != 0 {
+			fmt.Fprintf(a.stderr, "usage: %s watchdog status [--config path] [--json]\n", a.programName)
+			return 2
+		}
+		resolvedPath, err := config.ResolveLoadPath(*configPath)
+		if err != nil {
+			fmt.Fprintf(a.stderr, "watchdog status failed: %v\n", err)
+			return 1
+		}
+		cfg, err := loadConfig(resolvedPath)
+		if err != nil {
+			fmt.Fprintf(a.stderr, "watchdog status failed: %v\n", err)
+			return 1
+		}
+		rec, alive := readWatchdogProcessStatus(cfg.CacheDir)
+		snap, snapErr := stack.ReadWatchdogSnapshot(watchdogStatePath(cfg.CacheDir))
+		payload := map[string]any{
+			"running":     alive,
+			"config_path": resolvedPath,
+			"cache_dir":   cfg.CacheDir,
+			"log_path":    watchdogLogPath(cfg.CacheDir),
+			"policy":      formatAutoReconnectPolicyView(cfg.AutoReconnectPolicy()),
+		}
+		if alive && rec != nil {
+			payload["pid"] = rec.PID
+			payload["started_at"] = rec.StartedAt
+		}
+		if snapErr == nil {
+			payload["snapshot"] = snap
+		}
+		if *asJSON {
+			return writeConfigJSON(a.stdout, payload)
+		}
+		if alive && rec != nil {
+			fmt.Fprintf(a.stdout, "watchdog: running (pid=%d started=%s)\n", rec.PID, rec.StartedAt.Format(time.RFC3339))
+		} else {
+			fmt.Fprintln(a.stdout, "watchdog: stopped")
+		}
+		fmt.Fprintf(a.stdout, "log: %s\n", watchdogLogPath(cfg.CacheDir))
+		if snapErr == nil && len(snap.Members) > 0 {
+			for _, m := range snap.Members {
+				backoff := "-"
+				if m.CurrentBackoff != "" {
+					backoff = m.CurrentBackoff
+				}
+				fmt.Fprintf(a.stdout, "  %-22s auto_reconnect=%-5t healthy=%-5t failures=%d reconnects=%d/%d backoff=%s\n",
+					m.Selector, m.AutoReconnect, m.Healthy, m.ConsecutiveFailures, m.ReconnectSuccesses, m.ReconnectAttempts, backoff)
+			}
+		}
+		return 0
+
+	case "start":
+		fs := flag.NewFlagSet("watchdog start", flag.ContinueOnError)
+		fs.SetOutput(a.stderr)
+		configPath := fs.String("config", "", "Path to config file")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() != 0 {
+			fmt.Fprintf(a.stderr, "usage: %s watchdog start [--config path] [--json]\n", a.programName)
+			return 2
+		}
+		resolvedPath, err := config.ResolveLoadPath(*configPath)
+		if err != nil {
+			fmt.Fprintf(a.stderr, "watchdog start failed: %v\n", err)
+			return 1
+		}
+		cfg, err := loadConfig(resolvedPath)
+		if err != nil {
+			fmt.Fprintf(a.stderr, "watchdog start failed: %v\n", err)
+			return 1
+		}
+		pid, alreadyRunning, err := ensureWatchdogRunningFunc(cfg, resolvedPath, true)
+		if err != nil {
+			fmt.Fprintf(a.stderr, "watchdog start failed: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			return writeConfigJSON(a.stdout, map[string]any{
+				"running":         true,
+				"pid":             pid,
+				"already_running": alreadyRunning,
+				"config_path":     resolvedPath,
+				"log_path":        watchdogLogPath(cfg.CacheDir),
+			})
+		}
+		if alreadyRunning {
+			fmt.Fprintf(a.stdout, "watchdog: already running (pid=%d)\n", pid)
+		} else {
+			fmt.Fprintf(a.stdout, "watchdog: started (pid=%d log=%s)\n", pid, watchdogLogPath(cfg.CacheDir))
+		}
+		return 0
+
+	case "stop":
+		fs := flag.NewFlagSet("watchdog stop", flag.ContinueOnError)
+		fs.SetOutput(a.stderr)
+		configPath := fs.String("config", "", "Path to config file")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() != 0 {
+			fmt.Fprintf(a.stderr, "usage: %s watchdog stop [--config path] [--json]\n", a.programName)
+			return 2
+		}
+		resolvedPath, err := config.ResolveLoadPath(*configPath)
+		if err != nil {
+			fmt.Fprintf(a.stderr, "watchdog stop failed: %v\n", err)
+			return 1
+		}
+		cfg, err := loadConfig(resolvedPath)
+		if err != nil {
+			fmt.Fprintf(a.stderr, "watchdog stop failed: %v\n", err)
+			return 1
+		}
+		stopped, err := stopWatchdogFunc(cfg)
+		if err != nil {
+			fmt.Fprintf(a.stderr, "watchdog stop failed: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			return writeConfigJSON(a.stdout, map[string]any{"stopped": stopped, "config_path": resolvedPath})
+		}
+		if stopped {
+			fmt.Fprintln(a.stdout, "watchdog: stopped")
+		} else {
+			fmt.Fprintln(a.stdout, "watchdog: not running")
+		}
+		return 0
+
+	case "run":
+		return a.runWatchdogLoop(rest, false)
+
+	default:
+		fmt.Fprintf(a.stderr, "unknown watchdog subcommand %q; use status, start, stop, or run\n", sub)
+		return 2
+	}
+}
+
+func (a *App) runWatchdogDaemon(args []string) int {
+	return a.runWatchdogLoop(args, true)
+}
+
+func (a *App) runWatchdogLoop(args []string, daemonMode bool) int {
+	fs := flag.NewFlagSet("watchdog run", flag.ContinueOnError)
+	fs.SetOutput(a.stderr)
+	configPath := fs.String("config", "", "Path to config file")
+	once := fs.Bool("once", false, "Run a single health check pass and exit")
+	keepAlive := fs.Bool("keep-alive", false, "Stay running even when no auto_reconnect tunnels are currently tracked")
+	intervalOverride := fs.Duration("interval", 0, "Override check interval")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintf(a.stderr, "usage: %s watchdog run [--config path] [--once] [--interval duration]\n", a.programName)
+		return 2
+	}
+	resolvedPath, err := config.ResolveLoadPath(*configPath)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "watchdog failed: %v\n", err)
+		return 1
+	}
+	cfg, err := loadConfig(resolvedPath)
+	if err != nil {
+		fmt.Fprintf(a.stderr, "watchdog failed: %v\n", err)
+		return 1
+	}
+
+	var unlock func()
+	if !*once {
+		unlock, err = acquireWatchdogSingletonLock(cfg.CacheDir)
+		if err != nil {
+			if daemonMode {
+				// Another watchdog instance already owns this cache dir; exit cleanly.
+				return 0
+			}
+			fmt.Fprintf(a.stderr, "watchdog already running for %s: %v\n", cfg.CacheDir, err)
+			return 1
+		}
+		defer unlock()
+		_ = writeWatchdogProcessRecord(cfg.CacheDir, resolvedPath)
+		defer func() { _ = os.Remove(watchdogPIDPath(cfg.CacheDir)) }()
+	}
+
+	var logWriter io.Writer = a.stderr
+	if daemonMode {
+		if err := os.MkdirAll(cfg.CacheDir, 0o700); err == nil {
+			if f, ferr := os.OpenFile(watchdogLogPath(cfg.CacheDir), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); ferr == nil {
+				defer f.Close()
+				logWriter = f
+			}
+		}
+	}
+
+	coord := &reloadingMonitorCoordinator{
+		app:          a,
+		configPath:   resolvedPath,
+		fallbackCfg:  cfg,
+		fallbackPath: resolvedPath,
+	}
+
+	monitor := stack.NewMonitor(stack.MonitorOptions{
+		Coordinator:  coord,
+		ConfigPath:   resolvedPath,
+		StatePath:    watchdogStatePath(cfg.CacheDir),
+		Log:          logWriter,
+		StopWhenIdle: daemonMode && !*keepAlive,
+		Policy: func() stack.MonitorPolicy {
+			liveCfg, lerr := loadConfig(resolvedPath)
+			if lerr != nil {
+				liveCfg = cfg
+			}
+			p := liveCfg.AutoReconnectPolicy()
+			mp := stack.MonitorPolicy{
+				CheckInterval:    p.CheckInterval,
+				InitialBackoff:   p.InitialBackoff,
+				MaxBackoff:       p.MaxBackoff,
+				FailureThreshold: p.FailureThreshold,
+				StableResetAfter: p.StableResetAfter,
+			}
+			if *intervalOverride > 0 {
+				mp.CheckInterval = *intervalOverride
+			}
+			return mp
+		},
+		IsAutoReconnectEnabled: func(selector string) bool {
+			liveCfg, lerr := loadConfig(resolvedPath)
+			if lerr != nil {
+				liveCfg = cfg
+			}
+			enabled, _, _, rerr := liveCfg.AutoReconnectFor(selector)
+			if rerr != nil {
+				return false
+			}
+			return enabled
+		},
+		HealthCheck: func(ctx context.Context, member stack.MemberState, cursor *stack.LogCursor) stack.HealthResult {
+			liveCfg, lerr := loadConfig(resolvedPath)
+			if lerr != nil {
+				liveCfg = cfg
+			}
+			return checkTunnelMemberHealth(ctx, liveCfg, member, cursor)
+		},
+		OnOverlayReconnected: func(member stack.MemberState) {
+			liveCfg, lerr := loadConfig(resolvedPath)
+			if lerr != nil {
+				liveCfg = cfg
+			}
+			if liveCfg.FlushWebKitNetworking() {
+				// Pass maxLines=0 so logtail uses plain O_APPEND and NEVER unlinks
+				// the live inode openconnect holds open for its session log.
+				session.FlushWebKitNetworking(member.LogPath, 0)
+			}
+		},
+	})
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if *once {
+		if _, err := monitor.CheckOnce(ctx); err != nil {
+			fmt.Fprintf(a.stderr, "watchdog check failed: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+	if err := monitor.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintf(logWriter, "watchdog exited with error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// checkInterfaceUpWithIPv4 verifies that the named utun interface exists, has
+// FlagUp set, and carries at least one non-link-local IPv4 address.
+func checkInterfaceUpWithIPv4(name string) (up bool, hasIPv4 bool, err error) {
+	iface, err := net.InterfaceByName(name)
+	if err != nil {
+		return false, false, err
+	}
+	if iface.Flags&net.FlagUp == 0 {
+		return false, false, nil
+	}
+	addrs, err := iface.Addrs()
+	if err != nil {
+		return true, false, err
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil {
+			continue
+		}
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			unmapped := addr.Unmap()
+			if unmapped.Is4() && !unmapped.IsLinkLocalUnicast() && !unmapped.IsUnspecified() {
+				hasIPv4 = true
+				break
+			}
+		}
+	}
+	return true, hasIPv4, nil
+}
+
+// checkTunnelMemberHealth augments stack.DefaultMemberHealthCheck with live
+// interface UP + IPv4 checks, sidecar PID+identity liveness, sidecar log error
+// scanning, and context-aware loopback SOCKS5 reachability for AmneziaWG/Xray.
+func checkTunnelMemberHealth(ctx context.Context, cfg config.ProjectConfig, member stack.MemberState, cursor *stack.LogCursor) stack.HealthResult {
+	base := stack.DefaultMemberHealthCheck(ctx, member, cursor)
+	if !base.Healthy {
+		return base
+	}
+	if ifaceName := strings.TrimSpace(member.Interface); ifaceName != "" {
+		up, hasIPv4, err := watchdogInterfaceHealthFunc(ifaceName)
+		if err != nil || !up {
+			return stack.HealthResult{Healthy: false, Immediate: false, Reason: "interface_down:" + ifaceName}
+		}
+		if !hasIPv4 {
+			return stack.HealthResult{Healthy: false, Immediate: false, Reason: "interface_no_ipv4:" + ifaceName}
+		}
+	}
+	if member.Spec.Role == "egress" {
+		effective, _, err := cfg.Effective(config.SelectionOptions{
+			Server:              member.Spec.Server,
+			Profile:             member.Spec.Profile,
+			AllowMissingProfile: true,
+		})
+		if err == nil {
+			engineType := effective.EngineType()
+			if cur, loadErr := session.LoadCurrent(effective.CacheDir); loadErr == nil && (member.SessionID == "" || cur.ID == member.SessionID) {
+				if strings.TrimSpace(cur.Engine) != "" {
+					engineType = cur.Engine
+				}
+				for _, sc := range cur.Sidecars {
+					alive, perr := session.ProcessAlive(sc.PID)
+					if perr == nil && !alive {
+						return stack.HealthResult{Healthy: false, Immediate: true, Reason: "sidecar_exited:" + sc.Name}
+					}
+					if alive {
+						comm, started, idErr := processidentity.Read(sc.PID)
+						if idErr == nil && !processidentity.Matches(comm, started, sc.ProcessComm, sc.ProcessStart, sc.Name) {
+							return stack.HealthResult{Healthy: false, Immediate: true, Reason: "sidecar_pid_reused:" + sc.Name}
+						}
+					}
+					if cursor != nil && strings.TrimSpace(sc.LogPath) != "" {
+						if lower := stack.ScanAppendedLog(sc.LogPath, cur.ID+":"+sc.Name, &cursor.SidecarSessionID, &cursor.SidecarOffset); lower != "" {
+							for _, pat := range stack.SidecarDegradedLogPatterns {
+								if strings.Contains(lower, pat) {
+									return stack.HealthResult{Healthy: false, Immediate: false, Reason: "sidecar_log:" + pat}
+								}
+							}
+						}
+					}
+				}
+			}
+			// Verify loopback SOCKS5 listener on sidecar engines (AmneziaWG / Xray).
+			var socksAddr string
+			switch engineType {
+			case config.EngineAWG:
+				socksAddr = net.JoinHostPort(effective.AWGSocksListen(), strconv.Itoa(effective.AWGSocksPort()))
+			case config.EngineXray:
+				socksAddr = net.JoinHostPort(effective.XraySocksListen(), strconv.Itoa(effective.XraySocksPort()))
+			}
+			if socksAddr != "" {
+				dialCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+				conn, derr := watchdogDialContextFunc(dialCtx, "tcp", socksAddr)
+				cancel()
+				if derr != nil {
+					return stack.HealthResult{Healthy: false, Immediate: false, Reason: "sidecar_socks_unreachable:" + socksAddr}
+				}
+				_ = conn.Close()
+			}
+		}
+	}
+	return stack.HealthResult{Healthy: true}
+}
+
+func acquireWatchdogSingletonLock(cacheDir string) (func(), error) {
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(watchdogLockPath(cacheDir), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
+func writeWatchdogProcessRecord(cacheDir, configPath string) error {
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		return err
+	}
+	pid := os.Getpid()
+	comm, started, _ := processidentity.Read(pid)
+	rec := watchdogProcessRecord{
+		PID:          pid,
+		ConfigPath:   configPath,
+		ProcessComm:  comm,
+		ProcessStart: started,
+		StartedAt:    time.Now().UTC(),
+	}
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(cacheDir, ".watchdog-pid-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(append(data, '\n')); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, watchdogPIDPath(cacheDir))
+}
+
+func readWatchdogProcessStatus(cacheDir string) (*watchdogProcessRecord, bool) {
+	data, err := os.ReadFile(watchdogPIDPath(cacheDir))
+	if err != nil {
+		return nil, false
+	}
+	var rec watchdogProcessRecord
+	if err := json.Unmarshal(data, &rec); err != nil || rec.PID <= 0 {
+		return nil, false
+	}
+	alive, err := session.ProcessAlive(rec.PID)
+	if err != nil || !alive {
+		return &rec, false
+	}
+	comm, started, idErr := processidentity.Read(rec.PID)
+	if idErr != nil {
+		if errors.Is(idErr, processidentity.ErrUnsupported) {
+			return &rec, true
+		}
+		// Fail closed: never claim or signal an unverified PID.
+		return &rec, false
+	}
+	if !processidentity.Matches(comm, started, rec.ProcessComm, rec.ProcessStart, "tun-wave") {
+		return &rec, false
+	}
+	return &rec, true
+}
+
+func ensureWatchdogRunning(cfg config.ProjectConfig, configPath string, keepAlive bool) (int, bool, error) {
+	if rec, alive := readWatchdogProcessStatus(cfg.CacheDir); alive && rec != nil {
+		return rec.PID, true, nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return 0, false, fmt.Errorf("resolve executable for watchdog: %w", err)
+	}
+	if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+		exe = resolved
+	}
+	if err := os.MkdirAll(cfg.CacheDir, 0o700); err != nil {
+		return 0, false, err
+	}
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return 0, false, err
+	}
+	defer devNull.Close()
+
+	args := []string{watchdogDaemonCommand, "--config", configPath}
+	if keepAlive {
+		args = append(args, "--keep-alive")
+	}
+	cmd := exec.Command(exe, args...)
+	cmd.Stdin = devNull
+	cmd.Stdout = devNull
+	cmd.Stderr = devNull
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return 0, false, fmt.Errorf("start watchdog: %w", err)
+	}
+	pid := cmd.Process.Pid
+	_ = cmd.Process.Release()
+
+	// Wait briefly for the daemon to acquire watchdog.lock and publish watchdog-pid.json
+	// so an immediate `watchdog status` observes running state and concurrent starts coalesce.
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if rec, alive := readWatchdogProcessStatus(cfg.CacheDir); alive && rec != nil {
+			return rec.PID, false, nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return pid, false, nil
+}
+
+func stopWatchdog(cfg config.ProjectConfig) (bool, error) {
+	rec, alive := readWatchdogProcessStatus(cfg.CacheDir)
+	if !alive || rec == nil {
+		_ = os.Remove(watchdogPIDPath(cfg.CacheDir))
+		return false, nil
+	}
+	if err := syscall.Kill(rec.PID, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return false, err
+	}
+	// Allow up to 15s for any in-flight reconnect to complete cleanly before SIGKILL.
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, stillAlive := readWatchdogProcessStatus(cfg.CacheDir); !stillAlive {
+			_ = os.Remove(watchdogPIDPath(cfg.CacheDir))
+			return true, nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// Re-verify process identity before escalating to SIGKILL.
+	if recNow, stillAlive := readWatchdogProcessStatus(cfg.CacheDir); stillAlive && recNow != nil && recNow.PID == rec.PID {
+		_ = syscall.Kill(rec.PID, syscall.SIGKILL)
+	}
+	_ = os.Remove(watchdogPIDPath(cfg.CacheDir))
+	return true, nil
+}
+
+// anyMemberAutoReconnect reports whether any tracked member (active OR currently
+// reconnecting/backing off) has effective auto_reconnect=true.
+func anyMemberAutoReconnect(cfg config.ProjectConfig, members []stack.MemberState) bool {
+	for _, m := range members {
+		sel := stack.CanonicalMemberSelector(m.Spec)
+		if enabled, _, _, err := cfg.AutoReconnectFor(sel); err == nil && enabled {
+			return true
+		}
+	}
+	return false
+}

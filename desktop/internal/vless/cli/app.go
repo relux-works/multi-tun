@@ -83,6 +83,10 @@ func (a *App) Run(args []string) int {
 		return a.runReconnect(args[1:])
 	case "reconcile":
 		return a.runReconcile(args[1:])
+	case "watchdog":
+		return a.runWatchdog(args[1:])
+	case watchdogDaemonCommand:
+		return a.runWatchdogDaemon(args[1:])
 	case "status":
 		return a.runStatus(args[1:])
 	case "doctor":
@@ -585,6 +589,7 @@ func (a *App) printUsage() {
 	fmt.Fprintf(a.stdout, "  %s down [--config path] [--force] [--timeout duration] <profile>\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s reconnect [--config path] [--server name | server [profile]] [--profile name] [--selector selector] [--transport tcp|grpc] [--output path] [--refresh] [--timeout duration] [--force]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s reconcile [--config path] [--force] [--reason label]\n", a.programName)
+	fmt.Fprintf(a.stdout, "  %s watchdog status|start|stop|run [--config path] [--json|--once|--interval duration]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s status [--config path] [--server name | server [profile]] [--profile name] [--selector selector] [--transport tcp|grpc] [--refresh]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s diagnose [tunnel] [--config path]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s diagnose config [--config path] [--server name | server [profile]] [--profile name] [--selector selector] [--transport tcp|grpc]\n", a.programName)
@@ -592,7 +597,7 @@ func (a *App) printUsage() {
 	fmt.Fprintf(a.stdout, "  %s render [--config path] [--server name | server [profile]] [--profile name] [--selector selector] [--transport tcp|grpc] [--output path] [--refresh]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s failclosed status|apply|on|off [--config path]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s guard on|off|status [--config path]\n", a.programName)
-	fmt.Fprintf(a.stdout, "  %s config guide|schema|query|eval|mutate|batch|rule|catalog|guard|dns|tun|validate|preview [--config path]\n", a.programName)
+	fmt.Fprintf(a.stdout, "  %s config guide|schema|query|eval|mutate|batch|rule|catalog|guard|dns|tun|tunnel|validate|preview [--config path]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s auth <server|migrate> [--stdin | --clipboard | --check | --delete] [--service name] [--fallback-service name] [--account name] [--allow-placeholder]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s doctor [--config path] [--json]\n", a.programName)
 	fmt.Fprintf(a.stdout, "  %s trace [--config path] [--json] [--timeout duration] [--http-scheme https|http] [--no-http] <host>\n", a.programName)

@@ -101,12 +101,24 @@ func applySystemDNSHandoff(current *CurrentSession, options StartOptions) error 
 // closing tabs) immediately after DNS handoff succeeds when enabled via
 // dns.flush_webkit_networking.
 func flushWebKitNetworkingIfEnabled(current *CurrentSession, options StartOptions) {
-	if runtime.GOOS != "darwin" || !options.FlushWebKitNetworking {
+	if !options.FlushWebKitNetworking {
+		return
+	}
+	FlushWebKitNetworking(current.LogPath, current.LogMaxLines)
+}
+
+// FlushWebKitNetworking flushes the macOS DNS cache and restarts
+// com.apple.WebKit.Networking on Darwin, logging [info] webkit_networking_flush_ok
+// to logPath when non-empty. Safe to call after either egress or overlay reconnects.
+func FlushWebKitNetworking(logPath string, maxLines int) {
+	if runtime.GOOS != "darwin" {
 		return
 	}
 	flushMacOSDNSCacheSession()
 	restartWebKitNetworkingSession()
-	appendSessionLog(*current, logLevelInfo, "webkit_networking_flush_ok\n")
+	if strings.TrimSpace(logPath) != "" {
+		appendSessionLogPath(logPath, maxLines, logLevelInfo, "webkit_networking_flush_ok\n")
+	}
 }
 
 func applyScutilDNSHandoff(current *CurrentSession, options StartOptions, dnsServers []string) error {
