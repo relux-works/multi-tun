@@ -63,22 +63,24 @@ var iso3166Alpha2 = func() map[string]struct{} {
 }()
 
 type ProjectConfig struct {
-	Stack                 []string                 `json:"stack,omitempty"`
-	OpenConnectConfigPath string                   `json:"openconnect_config_path,omitempty"`
-	OpenConnect           *OpenConnectServerConfig `json:"-"`
-	Current               *CurrentConfig           `json:"current,omitempty"`
-	Servers               map[string]ServerConfig  `json:"servers,omitempty"`
-	CacheDir              string                   `json:"cache_dir,omitempty"`
-	Source                SourceConfig             `json:"source,omitempty"`
-	Default               *DefaultConfig           `json:"default,omitempty"`
-	Network               NetworkConfig            `json:"network,omitempty"`
-	Launch                *LaunchConfig            `json:"launch,omitempty"`
-	Catalog               map[string]CatalogEntry  `json:"catalog,omitempty"`
-	Routing               RoutingConfig            `json:"routing,omitempty"`
-	Engine                *EngineConfig            `json:"engine,omitempty"`
-	Singbox               *SingboxConfig           `json:"singbox,omitempty"`
-	DNS                   DNSConfig                `json:"dns,omitempty"`
-	Logging               LoggingConfig            `json:"logging,omitempty"`
+	Stack                     []string                   `json:"stack,omitempty"`
+	OpenConnectConfigPath     string                     `json:"openconnect_config_path,omitempty"`
+	OpenConnect               *OpenConnectServerConfig   `json:"-"`
+	Current                   *CurrentConfig             `json:"current,omitempty"`
+	Servers                   map[string]ServerConfig    `json:"servers,omitempty"`
+	CacheDir                  string                     `json:"cache_dir,omitempty"`
+	Source                    SourceConfig               `json:"source,omitempty"`
+	Default                   *DefaultConfig             `json:"default,omitempty"`
+	Network                   NetworkConfig              `json:"network,omitempty"`
+	Launch                    *LaunchConfig              `json:"launch,omitempty"`
+	Catalog                   map[string]CatalogEntry    `json:"catalog,omitempty"`
+	Routing                   RoutingConfig              `json:"routing,omitempty"`
+	Engine                    *EngineConfig              `json:"engine,omitempty"`
+	Singbox                   *SingboxConfig             `json:"singbox,omitempty"`
+	DNS                       DNSConfig                  `json:"dns,omitempty"`
+	Logging                   LoggingConfig              `json:"logging,omitempty"`
+	AutoReconnect             *bool                      `json:"auto_reconnect,omitempty"`
+	AutoReconnectPolicyConfig *AutoReconnectPolicyConfig `json:"auto_reconnect_policy,omitempty"`
 	// FailClosed lists services that must never leave by the direct route while
 	// the personal tunnel is down. Absent means enabled with the default list.
 	FailClosed *FailClosedConfig `json:"fail_closed,omitempty"`
@@ -126,15 +128,16 @@ type CurrentConfig struct {
 }
 
 type ServerConfig struct {
-	OpenConnect *OpenConnectServerConfig `json:"openconnect,omitempty"`
-	Source      SourceConfig             `json:"source,omitempty"`
-	CacheDir    string                   `json:"cache_dir,omitempty"`
-	Artifacts   *ArtifactsConfig         `json:"artifacts,omitempty"`
-	Routing     *RoutingConfig           `json:"routing,omitempty"`
-	Engine      *EngineConfig            `json:"engine,omitempty"`
-	Singbox     *SingboxConfig           `json:"singbox,omitempty"`
-	DNS         *DNSConfig               `json:"dns,omitempty"`
-	Profiles    map[string]ProfileConfig `json:"profiles,omitempty"`
+	OpenConnect   *OpenConnectServerConfig `json:"openconnect,omitempty"`
+	Source        SourceConfig             `json:"source,omitempty"`
+	CacheDir      string                   `json:"cache_dir,omitempty"`
+	Artifacts     *ArtifactsConfig         `json:"artifacts,omitempty"`
+	Routing       *RoutingConfig           `json:"routing,omitempty"`
+	Engine        *EngineConfig            `json:"engine,omitempty"`
+	Singbox       *SingboxConfig           `json:"singbox,omitempty"`
+	DNS           *DNSConfig               `json:"dns,omitempty"`
+	AutoReconnect *bool                    `json:"auto_reconnect,omitempty"`
+	Profiles      map[string]ProfileConfig `json:"profiles,omitempty"`
 }
 
 type OpenConnectServerConfig struct {
@@ -161,6 +164,7 @@ type ProfileConfig struct {
 	Engine             *EngineConfig             `json:"engine,omitempty"`
 	Singbox            *SingboxConfig            `json:"singbox,omitempty"`
 	DNS                *DNSConfig                `json:"dns,omitempty"`
+	AutoReconnect      *bool                     `json:"auto_reconnect,omitempty"`
 }
 
 type ProfileMatch struct {
@@ -729,6 +733,9 @@ func (c ProjectConfig) Validate() error {
 	if err := c.validateAllScopedDNSAndProcesses(); err != nil {
 		return err
 	}
+	if err := c.validateAutoReconnectPolicy(); err != nil {
+		return err
+	}
 	effective, _, err := c.Effective(SelectionOptions{AllowMissingProfile: true})
 	if err != nil {
 		return err
@@ -1112,6 +1119,11 @@ func (c ProjectConfig) Effective(options SelectionOptions) (ProjectConfig, Effec
 	effective.Engine = mergeEngineConfig(c.Engine, serverCfg.Engine)
 	effective.Singbox = mergeSingboxConfig(c.Singbox, serverCfg.Singbox)
 	effective.DNS = mergeDNSConfig(c.DNS, serverCfg.DNS)
+	effective.AutoReconnect = cloneBoolPtr(c.AutoReconnect)
+	effective.AutoReconnectPolicyConfig = cloneAutoReconnectPolicyConfig(c.AutoReconnectPolicyConfig)
+	if serverCfg.AutoReconnect != nil {
+		effective.AutoReconnect = cloneBoolPtr(serverCfg.AutoReconnect)
+	}
 	if (serverCfg.Engine != nil && normalizeEngineType(serverCfg.Engine.Type) == EngineOpenConnect) || strings.EqualFold(serverCfg.Source.Mode, SourceModeOpenConnect) {
 		effective.Engine = &EngineConfig{Type: EngineOpenConnect}
 		effective.Source = serverCfg.Source
@@ -1141,6 +1153,9 @@ func (c ProjectConfig) Effective(options SelectionOptions) (ProjectConfig, Effec
 		effective.Engine = mergeEngineConfig(effective.Engine, profileCfg.Engine)
 		effective.Singbox = mergeSingboxConfig(effective.Singbox, profileCfg.Singbox)
 		effective.DNS = mergeDNSConfig(effective.DNS, profileCfg.DNS)
+		if profileCfg.AutoReconnect != nil {
+			effective.AutoReconnect = cloneBoolPtr(profileCfg.AutoReconnect)
+		}
 		selector = firstNonEmpty(options.Selector, profileCfg.Selector, profileCfg.ProfileSelector, c.legacyDefaultProfileSelector())
 		transport = firstNonEmpty(options.Transport, profileCfg.profileTransport(), c.legacyDefaultProfileTransport())
 		match = cloneProfileMatch(profileCfg.Match)

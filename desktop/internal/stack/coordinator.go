@@ -716,18 +716,40 @@ func (c *Coordinator) Down(ctx context.Context, selector string, opts DownOption
 				break
 			}
 		}
+		saved, savedErr := c.saved()
+		if savedErr != nil {
+			return failedReport(refusal(ProviderUnavailable, StateStopping, selector, savedErr))
+		}
 		if target == nil {
 			if _, err := c.resolveSpec(ctx, selector); err != nil {
 				return failedReport(err)
 			}
-			return StackReport{Verdict: VerdictClose, State: stateFor(active), Members: active}, nil
+			// Remove only matching inactive/reconnecting tracked records (respecting
+			// profile when specified) while preserving healthy & reconnecting siblings.
+			var kept []MemberState
+			removed := false
+			for _, m := range saved.Members {
+				if m.Spec.Server == parsed.Server && (selectedProfile == "" || m.Spec.Profile == "" || m.Spec.Profile == selectedProfile) {
+					removed = true
+					continue
+				}
+				kept = append(kept, m)
+			}
+			if removed {
+				if saveErr := c.save(kept); saveErr != nil {
+					return failedReport(refusal(ProviderStartFailed, StateStopping, selector, saveErr))
+				}
+			}
+			merged := mergeActiveWithTrackedInactive(active, kept, parsed.Server)
+			return StackReport{Verdict: VerdictClose, State: stateFor(active), Members: merged}, nil
 		}
 		stopped, err := c.providers[target.Spec.Kind].Stop(ctx, target.Spec, opts.Force, defaultTimeout(opts.Timeout))
 		if err != nil || stopped.Active {
 			return failedReport(refusal(ProviderStartFailed, StateStopping, selector, errors.Join(err, errors.New("member did not stop"))))
 		}
 		remaining := without(active, target.Spec.Server)
-		if err := c.save(remaining); err != nil {
+		persisted := mergeActiveWithTrackedInactive(remaining, saved.Members, target.Spec.Server)
+		if err := c.save(persisted); err != nil {
 			return failedReport(refusal(ProviderStartFailed, StateStopping, selector, err))
 		}
 		if target.Spec.Role == "overlay" {
@@ -745,10 +767,11 @@ func (c *Coordinator) Down(ctx context.Context, selector string, opts DownOption
 				}
 			}
 		}
-		if err := c.save(remaining); err != nil {
+		persisted = mergeActiveWithTrackedInactive(remaining, saved.Members, target.Spec.Server)
+		if err := c.save(persisted); err != nil {
 			return failedReport(refusal(ProviderStartFailed, StateStopping, selector, err))
 		}
-		return StackReport{Verdict: VerdictClose, State: stateFor(remaining), Members: remaining, Transitions: []State{StateStopping, stateFor(remaining)}}, nil
+		return StackReport{Verdict: VerdictClose, State: stateFor(remaining), Members: persisted, Transitions: []State{StateStopping, stateFor(remaining)}}, nil
 	})
 }
 func healthy(m MemberState) bool {

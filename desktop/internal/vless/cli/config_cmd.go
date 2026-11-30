@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -60,6 +62,8 @@ func (a *App) runConfig(args []string) int {
 		return a.runConfigDNS(rest)
 	case "tun":
 		return a.runConfigTUN(rest)
+	case "tunnel", "tunnels":
+		return a.runConfigTunnel(rest)
 	case "validate":
 		return a.runConfigValidate(rest)
 	case "preview":
@@ -84,15 +88,16 @@ func (a *App) printConfigUsage() {
 	fmt.Fprintln(a.stdout, "Usage:")
 	fmt.Fprintf(a.stdout, "  %s guide [--with-status] [--config path] [--json]\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s schema [--config path]\n", prefix)
-	fmt.Fprintf(a.stdout, "  %s query <config.get|rules.list|catalog.list|guards.list|tunnels.list|dns.get|tun.get|rules.eval> [json] [--host host] [--ip ip] [--tunnel id] [--config path]\n", prefix)
+	fmt.Fprintf(a.stdout, "  %s query <config.get|rules.list|catalog.list|guards.list|tunnels.list|tunnel.get|dns.get|tun.get|rules.eval> [json] [--host host] [--ip ip] [--tunnel id] [--config path]\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s eval <host> [--ip ip] [--tunnel id] [--config path] [--json]\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s mutate <json|-> [--config path] [--no-apply] [--dry-run] [--json]\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s batch <json|-> [--config path] [--no-apply] [--dry-run] [--json]\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s rule list|upsert|delete|eval ...\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s catalog list|upsert|delete ...\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s guard list|upsert|delete ...\n", prefix)
-	fmt.Fprintf(a.stdout, "  %s dns get | direct set ... | proxy set ... | strategy set <strategy>\n", prefix)
+	fmt.Fprintf(a.stdout, "  %s dns get | direct set ... | proxy set ... | strategy set <strategy> | webkit-flush set <true|false>\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s tun get | set ... | exclude list|add|remove <cidr...>\n", prefix)
+	fmt.Fprintf(a.stdout, "  %s tunnel list | get [selector] | set <selector> --auto-reconnect <true|false> | auto-reconnect set <selector> <true|false>\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s validate [--strict] [--config path] [--json]\n", prefix)
 	fmt.Fprintf(a.stdout, "  %s preview [--tunnel id] [--config path] [--json]\n", prefix)
 }
@@ -307,10 +312,11 @@ func (a *App) runConfigGuide(args []string) int {
 
 	fmt.Fprintln(a.stdout, "## Commands")
 	fmt.Fprintf(a.stdout, "- Discover schema: `%s schema`\n", prefix)
-	fmt.Fprintf(a.stdout, "- Query state: `%s query <config.get|rules.list|catalog.list|guards.list|tunnels.list|dns.get|tun.get|rules.eval>`\n", prefix)
+	fmt.Fprintf(a.stdout, "- Query state: `%s query <config.get|rules.list|catalog.list|guards.list|tunnels.list|tunnel.get|dns.get|tun.get|rules.eval>`\n", prefix)
 	fmt.Fprintf(a.stdout, "- Evaluate host: `%s eval <host> [--tunnel amnezia/us] [--json]`\n", prefix)
 	fmt.Fprintf(a.stdout, "- Configure direct/proxy DNS & WebKit flush: `%s dns get` | `%s dns direct set --address <ip> --port 53 --type udp` | `%s dns proxy set ...` | `%s dns strategy set <strategy>` | `%s dns webkit-flush set <true|false>`\n", prefix, prefix, prefix, prefix, prefix)
 	fmt.Fprintf(a.stdout, "- Configure TUN MTU & route excludes: `%s tun get` | `%s tun set --mtu 1400` | `%s tun exclude add|remove <cidr...>`\n", prefix, prefix, prefix)
+	fmt.Fprintf(a.stdout, "- Configure per-tunnel auto_reconnect: `%s tunnel list` | `%s tunnel auto-reconnect set <server|server/profile> <true|false>`\n", prefix, prefix)
 	fmt.Fprintf(a.stdout, "- Upsert rule: `%s rule upsert --id <id> --when \"<dsl>\" --action direct|proxy|reject [--description \"...\"] [--no-apply] [--dry-run]`\n", prefix)
 	fmt.Fprintf(a.stdout, "- Delete rule: `%s rule delete --id <id> [--no-apply]`\n", prefix)
 	fmt.Fprintf(a.stdout, "- Upsert catalog ref: `%s catalog upsert --id <id> --when \"<dsl>\" [--no-apply]`\n", prefix)
@@ -425,6 +431,14 @@ func (a *App) runConfigSchema(args []string) int {
 				"rule_fields": []string{"name", "domains", "hosts", "cidrs", "allowed_tunnels", "when"},
 				"description": "Fail-closed guard definitions supporting optional `when` DSL predicates.",
 			},
+			"auto_reconnect":                                   "Optional root default boolean (default false) inherited by servers/profiles that omit auto_reconnect.",
+			"servers.<name>.auto_reconnect":                    "Per-tunnel boolean toggle (default false) enabling automatic health monitoring and bounded exponential backoff reconnect for this server.",
+			"servers.<name>.profiles.<profile>.auto_reconnect": "Optional per-profile boolean override for auto_reconnect (takes precedence over server and root auto_reconnect).",
+			"auto_reconnect_policy": map[string]any{
+				"fields":      []string{"check_interval", "initial_backoff", "max_backoff", "failure_threshold", "stable_reset_after"},
+				"defaults":    formatAutoReconnectPolicyView(config.Default().AutoReconnectPolicy()),
+				"description": "Optional health check cadence and bounded exponential backoff parameters shared by per-tunnel monitors.",
+			},
 		},
 		"refusal_codes": map[string]string{
 			dsl.RefusalInvalidDSL:    "Invalid DSL syntax, unknown operator, invalid argument, invalid regex/CIDR, or schema violation.",
@@ -437,27 +451,29 @@ func (a *App) runConfigSchema(args []string) int {
 			"rules.list":   map[string]any{"description": "List DSL routing.rules and legacy bypass_suffixes/routes."},
 			"catalog.list": map[string]any{"description": "List all catalog entries with canonical expressions and dependency refs."},
 			"guards.list":  map[string]any{"description": "List fail_closed guard policy, services, and DSL rules."},
-			"tunnels.list": map[string]any{"description": "List configured tunnel servers, profiles, current selection, and stack."},
+			"tunnels.list": map[string]any{"description": "List configured tunnel servers, profiles, auto_reconnect state, current selection, and stack."},
+			"tunnel.get":   map[string]any{"params": []string{"tunnel|selector?"}, "description": "Inspect one tunnel's effective auto_reconnect state and policy (or list all tunnels when omitted)."},
 			"dns.get":      map[string]any{"description": "Inspect effective direct_resolver, proxy_resolver, and DNS strategy."},
 			"tun.get":      map[string]any{"description": "Inspect TUN interface, MTU, stack, fallback_address, and explicit/effective route_exclude_address."},
 			"rules.eval":   map[string]any{"params": []string{"host", "ips?", "tunnels?"}, "description": "Evaluate host/IP/tunnel through guards, DSL rules, and legacy routing with full ExplainTrace."},
 		},
 		"mutate_ops": map[string]any{
-			"rules.upsert":          map[string]any{"params": []string{"id", "when", "action", "outbound?", "dns_server?", "enabled?", "description?"}},
-			"rules.delete":          map[string]any{"params": []string{"id"}},
-			"catalog.upsert":        map[string]any{"params": []string{"id", "when?", "tunnels?", "description?"}},
-			"catalog.delete":        map[string]any{"params": []string{"id"}},
-			"guards.upsert":         map[string]any{"params": []string{"name", "when?", "domains?", "hosts?", "cidrs?", "allowed_tunnels?"}},
-			"guards.delete":         map[string]any{"params": []string{"name"}},
-			"dns.direct.set":        map[string]any{"params": []string{"address?", "port?", "type?", "route_exclude_cidr?"}},
-			"dns.proxy.set":         map[string]any{"params": []string{"address?", "port?", "type?", "tls_server_name?"}},
-			"dns.strategy.set":      map[string]any{"params": []string{"strategy"}},
-			"dns.webkit_flush.set":  map[string]any{"params": []string{"flush_webkit_networking|enabled"}},
-			"tun.set":               map[string]any{"params": []string{"mtu?", "stack?", "fallback_address?"}},
-			"tun.exclude.add":       map[string]any{"params": []string{"cidrs"}},
-			"tun.exclude.remove":    map[string]any{"params": []string{"cidrs"}},
-			"routing.processes.set": map[string]any{"params": []string{"process_names"}},
-			"tx.batch":              map[string]any{"params": []string{"ops"}},
+			"rules.upsert":               map[string]any{"params": []string{"id", "when", "action", "outbound?", "dns_server?", "enabled?", "description?"}},
+			"rules.delete":               map[string]any{"params": []string{"id"}},
+			"catalog.upsert":             map[string]any{"params": []string{"id", "when?", "tunnels?", "description?"}},
+			"catalog.delete":             map[string]any{"params": []string{"id"}},
+			"guards.upsert":              map[string]any{"params": []string{"name", "when?", "domains?", "hosts?", "cidrs?", "allowed_tunnels?"}},
+			"guards.delete":              map[string]any{"params": []string{"name"}},
+			"dns.direct.set":             map[string]any{"params": []string{"address?", "port?", "type?", "route_exclude_cidr?"}},
+			"dns.proxy.set":              map[string]any{"params": []string{"address?", "port?", "type?", "tls_server_name?"}},
+			"dns.strategy.set":           map[string]any{"params": []string{"strategy"}},
+			"dns.webkit_flush.set":       map[string]any{"params": []string{"flush_webkit_networking|enabled"}},
+			"tun.set":                    map[string]any{"params": []string{"mtu?", "stack?", "fallback_address?"}},
+			"tun.exclude.add":            map[string]any{"params": []string{"cidrs"}},
+			"tun.exclude.remove":         map[string]any{"params": []string{"cidrs"}},
+			"routing.processes.set":      map[string]any{"params": []string{"process_names"}},
+			"tunnels.auto_reconnect.set": map[string]any{"params": []string{"tunnel|selector", "auto_reconnect|enabled"}},
+			"tx.batch":                   map[string]any{"params": []string{"ops"}},
 		},
 	}
 	return writeConfigJSON(a.stdout, schema)
@@ -485,7 +501,7 @@ func (a *App) runConfigQuery(args []string) int {
 	}
 	pos := fs.Args()
 	if len(pos) == 0 || len(pos) > 2 {
-		fmt.Fprintf(a.stderr, "usage: %s query <config.get|rules.list|catalog.list|guards.list|tunnels.list|dns.get|tun.get|rules.eval> [json] [--host host] [--config path]\n", a.configCmdPrefix())
+		fmt.Fprintf(a.stderr, "usage: %s query <config.get|rules.list|catalog.list|guards.list|tunnels.list|tunnel.get|dns.get|tun.get|rules.eval> [json] [--host host] [--tunnel id] [--config path]\n", a.configCmdPrefix())
 		return 2
 	}
 	op := strings.ToLower(strings.TrimSpace(pos[0]))
@@ -527,6 +543,36 @@ func (a *App) runConfigQuery(args []string) int {
 		return writeConfigJSON(a.stdout, buildGuardsView(resolvedPath, cfg))
 	case "tunnels.list":
 		return writeConfigJSON(a.stdout, buildTunnelsView(resolvedPath, cfg))
+	case "tunnel.get":
+		sel := strings.TrimSpace(*tunnelFlag)
+		if len(rawParams) > 0 {
+			var p struct {
+				Tunnel   string `json:"tunnel"`
+				Selector string `json:"selector"`
+			}
+			dec := json.NewDecoder(bytes.NewReader(rawParams))
+			dec.DisallowUnknownFields()
+			if derr := dec.Decode(&p); derr != nil {
+				return a.emitRefusal(true, resolvedPath, dsl.NewRefusal(dsl.RefusalInvalidDSL, fmt.Sprintf("invalid tunnel.get params: %v", derr)))
+			}
+			var trailing any
+			if terr := dec.Decode(&trailing); !errors.Is(terr, io.EOF) {
+				return a.emitRefusal(true, resolvedPath, dsl.NewRefusal(dsl.RefusalInvalidDSL, "unexpected trailing token in tunnel.get params"))
+			}
+			if strings.TrimSpace(p.Tunnel) != "" {
+				sel = strings.TrimSpace(p.Tunnel)
+			} else if strings.TrimSpace(p.Selector) != "" {
+				sel = strings.TrimSpace(p.Selector)
+			}
+		}
+		if sel == "" {
+			return writeConfigJSON(a.stdout, buildTunnelAutoReconnectList(resolvedPath, cfg))
+		}
+		view, verr := buildSingleTunnelView(resolvedPath, cfg, sel)
+		if verr != nil {
+			return a.emitRefusal(true, resolvedPath, verr)
+		}
+		return writeConfigJSON(a.stdout, view)
 	case "dns.get":
 		return writeConfigJSON(a.stdout, buildDNSView(resolvedPath, cfg))
 	case "tun.get":
@@ -700,7 +746,7 @@ type mutateOpWire struct {
 	CIDRs          []string            `json:"cidrs,omitempty"`
 	AllowedTunnels []string            `json:"allowed_tunnels,omitempty"`
 
-	// DNS / TUN / Process bypass fields
+	// DNS / TUN / Process bypass / Tunnel auto_reconnect fields
 	Address               *string  `json:"address,omitempty"`
 	Port                  *int     `json:"port,omitempty"`
 	ResolverType          *string  `json:"type,omitempty"`
@@ -712,6 +758,9 @@ type mutateOpWire struct {
 	Stack                 *string  `json:"stack,omitempty"`
 	FallbackAddress       *string  `json:"fallback_address,omitempty"`
 	ProcessNames          []string `json:"process_names,omitempty"`
+	Tunnel                string   `json:"tunnel,omitempty"`
+	Selector              string   `json:"selector,omitempty"`
+	AutoReconnect         *bool    `json:"auto_reconnect,omitempty"`
 
 	// Batch ops
 	Ops []mutateOpWire `json:"ops,omitempty"`
@@ -749,6 +798,9 @@ func (m *mutateOpWire) UnmarshalJSON(data []byte) error {
 		Stack                 *string              `json:"stack,omitempty"`
 		FallbackAddress       *string              `json:"fallback_address,omitempty"`
 		ProcessNames          []string             `json:"process_names,omitempty"`
+		Tunnel                string               `json:"tunnel,omitempty"`
+		Selector              string               `json:"selector,omitempty"`
+		AutoReconnect         *bool                `json:"auto_reconnect,omitempty"`
 		Ops                   []mutateOpWire       `json:"ops,omitempty"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
@@ -793,6 +845,9 @@ func (m *mutateOpWire) UnmarshalJSON(data []byte) error {
 		Stack:                 raw.Stack,
 		FallbackAddress:       raw.FallbackAddress,
 		ProcessNames:          raw.ProcessNames,
+		Tunnel:                raw.Tunnel,
+		Selector:              raw.Selector,
+		AutoReconnect:         raw.AutoReconnect,
 		Ops:                   raw.Ops,
 	}
 	return nil
@@ -1461,18 +1516,25 @@ func acquireConfigMutationLock(configPath string) (func(), error) {
 }
 
 type mutatedSections struct {
-	catalog         bool
-	rules           bool
-	directProcesses bool
-	failClosed      bool
-	dnsDirect       bool
-	dnsProxy        bool
-	dnsStrategy     bool
-	dnsFlushWebKit  bool
-	tunMTU          bool
-	tunStack        bool
-	tunFallback     bool
-	tunExcludes     bool
+	catalog             bool
+	rules               bool
+	directProcesses     bool
+	failClosed          bool
+	dnsDirect           bool
+	dnsProxy            bool
+	dnsStrategy         bool
+	dnsFlushWebKit      bool
+	tunMTU              bool
+	tunStack            bool
+	tunFallback         bool
+	tunExcludes         bool
+	tunnelAutoReconnect map[string]bool
+}
+
+func (m mutatedSections) needsDataPlaneReconcile() bool {
+	return m.catalog || m.rules || m.directProcesses || m.failClosed ||
+		m.dnsDirect || m.dnsProxy || m.dnsStrategy || m.dnsFlushWebKit ||
+		m.tunMTU || m.tunStack || m.tunFallback || m.tunExcludes
 }
 
 // patchConfigRawJSON surgically updates only the mutated sections inside the
@@ -1708,6 +1770,64 @@ func patchConfigRawJSON(rawBytes []byte, candidate config.ProjectConfig, dirty m
 			root["fail_closed"] = b
 		}
 	}
+	if len(dirty.tunnelAutoReconnect) > 0 {
+		serversObj := map[string]json.RawMessage{}
+		if existing, ok := root["servers"]; ok && len(bytes.TrimSpace(existing)) > 0 && !bytes.Equal(bytes.TrimSpace(existing), []byte("null")) {
+			if err := json.Unmarshal(existing, &serversObj); err != nil {
+				return nil, err
+			}
+		}
+		for key, enabled := range dirty.tunnelAutoReconnect {
+			srvName, profName, hasProf := strings.Cut(key, "/")
+			srvObj := map[string]json.RawMessage{}
+			if existingSrv, ok := serversObj[srvName]; ok && len(bytes.TrimSpace(existingSrv)) > 0 && !bytes.Equal(bytes.TrimSpace(existingSrv), []byte("null")) {
+				if err := json.Unmarshal(existingSrv, &srvObj); err != nil {
+					return nil, err
+				}
+			}
+			bVal, err := json.Marshal(enabled)
+			if err != nil {
+				return nil, err
+			}
+			if !hasProf || profName == "" {
+				srvObj["auto_reconnect"] = bVal
+			} else {
+				profilesObj := map[string]json.RawMessage{}
+				if existingProfs, ok := srvObj["profiles"]; ok && len(bytes.TrimSpace(existingProfs)) > 0 && !bytes.Equal(bytes.TrimSpace(existingProfs), []byte("null")) {
+					if err := json.Unmarshal(existingProfs, &profilesObj); err != nil {
+						return nil, err
+					}
+				}
+				profObj := map[string]json.RawMessage{}
+				if existingProf, ok := profilesObj[profName]; ok && len(bytes.TrimSpace(existingProf)) > 0 && !bytes.Equal(bytes.TrimSpace(existingProf), []byte("null")) {
+					if err := json.Unmarshal(existingProf, &profObj); err != nil {
+						return nil, err
+					}
+				}
+				profObj["auto_reconnect"] = bVal
+				pb, err := json.Marshal(profObj)
+				if err != nil {
+					return nil, err
+				}
+				profilesObj[profName] = pb
+				psb, err := json.Marshal(profilesObj)
+				if err != nil {
+					return nil, err
+				}
+				srvObj["profiles"] = psb
+			}
+			sb, err := json.Marshal(srvObj)
+			if err != nil {
+				return nil, err
+			}
+			serversObj[srvName] = sb
+		}
+		b, err := json.Marshal(serversObj)
+		if err != nil {
+			return nil, err
+		}
+		root["servers"] = b
+	}
 	formatted, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return nil, err
@@ -1789,11 +1909,33 @@ func (a *App) executeConfigMutation(configPath string, ops []mutateOpWire, reaso
 		return a.emitRefusal(asJSON, resolvedPath, err)
 	}
 
-	// Stage 6: hot-reconcile unless --no-apply.
+	// Stage 6: hot-reconcile unless --no-apply or the mutation only updated
+	// control-plane metadata (such as per-tunnel auto_reconnect) that the
+	// watchdog hot-reloads without restarting active tunnels.
 	verdict := "Admit"
 	applied := false
 	var reconcileOut, reconcileErr string
-	if !noApply {
+	if !noApply && !dirty.needsDataPlaneReconcile() && len(dirty.tunnelAutoReconnect) > 0 && loadedAfter.AnyAutoReconnectEnabled() {
+		// Control-plane only apply: if active-stack.json tracks active tunnels that now
+		// have auto_reconnect=true, ensure the singleton watchdog is running without
+		// restarting any live tunnel.
+		if fileExists(filepath.Join(loadedAfter.CacheDir, "active-stack.json")) {
+			if coord, cerr := a.buildStackCoordinator(loadedAfter, resolvedPath, false); cerr == nil {
+				if tracked, terr := coord.TrackedMembers(context.Background()); terr == nil && anyMemberAutoReconnect(loadedAfter, tracked) {
+					if pid, already, werr := ensureWatchdogRunningFunc(loadedAfter, resolvedPath, false); werr == nil {
+						applied = true
+						verdict = "Close"
+						if already {
+							reconcileOut = fmt.Sprintf("watchdog already running (pid=%d); hot-reloading auto_reconnect", pid)
+						} else {
+							reconcileOut = fmt.Sprintf("watchdog started (pid=%d) for auto_reconnect", pid)
+						}
+					}
+				}
+			}
+		}
+	}
+	if !noApply && dirty.needsDataPlaneReconcile() {
 		var recOutBuf, recErrBuf bytes.Buffer
 		child := NewWithName(&recOutBuf, &recErrBuf, a.programName)
 		recArgs := []string{"--force", "--reason", "configurator_" + reason, "--config", resolvedPath}
@@ -2211,6 +2353,46 @@ func applySingleMutationOp(cfg *config.ProjectConfig, op mutateOpWire, dirty *mu
 		dirty.directProcesses = true
 		return fmt.Sprintf("routing.processes.set(%d)", len(cfg.Routing.DirectProcessNames)), nil
 
+	case "tunnels.auto_reconnect.set":
+		rawSel := strings.TrimSpace(op.Tunnel)
+		if rawSel == "" {
+			rawSel = strings.TrimSpace(op.Selector)
+		}
+		if rawSel == "" {
+			rawSel = strings.TrimSpace(op.ID)
+		}
+		val := op.AutoReconnect
+		if val == nil {
+			val = op.Enabled
+		}
+		if val == nil {
+			return "", dsl.NewRefusal(dsl.RefusalInvalidDSL, "tunnels.auto_reconnect.set requires auto_reconnect (or enabled) boolean field")
+		}
+		srvName, profName, err := cfg.ResolveTunnelSelector(rawSel)
+		if err != nil {
+			return "", err
+		}
+		bVal := *val
+		srv := cfg.Servers[srvName]
+		key := srvName
+		if profName == "" {
+			srv.AutoReconnect = &bVal
+		} else {
+			key = srvName + "/" + profName
+			if srv.Profiles == nil {
+				srv.Profiles = map[string]config.ProfileConfig{}
+			}
+			prof := srv.Profiles[profName]
+			prof.AutoReconnect = &bVal
+			srv.Profiles[profName] = prof
+		}
+		cfg.Servers[srvName] = srv
+		if dirty.tunnelAutoReconnect == nil {
+			dirty.tunnelAutoReconnect = map[string]bool{}
+		}
+		dirty.tunnelAutoReconnect[key] = bVal
+		return fmt.Sprintf("tunnels.auto_reconnect.set(%s=%t)", key, bVal), nil
+
 	default:
 		return "", dsl.NewRefusal(dsl.RefusalInvalidDSL, fmt.Sprintf("unknown mutation op %q", op.Op))
 	}
@@ -2409,18 +2591,28 @@ func buildTunnelsView(configPath string, cfg config.ProjectConfig) map[string]an
 		if srv.Engine != nil {
 			engineType = srv.Engine.Type
 		}
-		servers[n] = map[string]any{
-			"engine":      engineType,
-			"source_mode": srv.Source.Mode,
-			"profiles":    profiles,
+		profileAuto := map[string]bool{}
+		for _, p := range profiles {
+			enabled, _, _, _ := cfg.AutoReconnectFor(n + "/" + p)
+			profileAuto[p] = enabled
 		}
+		srvAuto, _, _, _ := cfg.AutoReconnectFor(n)
+		entry := map[string]any{
+			"engine":                 engineType,
+			"source_mode":            srv.Source.Mode,
+			"profiles":               profiles,
+			"auto_reconnect":         srvAuto,
+			"profile_auto_reconnect": profileAuto,
+		}
+		servers[n] = entry
 	}
 	return map[string]any{
-		"config_path":   configPath,
-		"current":       cfg.Current,
-		"stack":         cfg.Stack,
-		"known_tunnels": cfg.KnownTunnels(),
-		"servers":       servers,
+		"config_path":           configPath,
+		"current":               cfg.Current,
+		"stack":                 cfg.Stack,
+		"known_tunnels":         cfg.KnownTunnels(),
+		"auto_reconnect_policy": formatAutoReconnectPolicyView(cfg.AutoReconnectPolicy()),
+		"servers":               servers,
 	}
 }
 
@@ -2467,20 +2659,34 @@ func redactedConfigView(configPath string, cfg config.ProjectConfig) map[string]
 		if len(profileDNS) > 0 {
 			entry["profile_dns"] = profileDNS
 		}
+		if srv.AutoReconnect != nil {
+			entry["auto_reconnect"] = *srv.AutoReconnect
+		}
+		profileAuto := map[string]bool{}
+		for pName, prof := range srv.Profiles {
+			if prof.AutoReconnect != nil {
+				profileAuto[pName] = *prof.AutoReconnect
+			}
+		}
+		if len(profileAuto) > 0 {
+			entry["profile_auto_reconnect"] = profileAuto
+		}
 		servers[name] = entry
 	}
 	return map[string]any{
-		"config_path":   configPath,
-		"current":       cfg.Current,
-		"stack":         cfg.Stack,
-		"network":       cfg.Network,
-		"dns":           cfg.DNS,
-		"logging":       cfg.Logging,
-		"catalog":       cfg.Catalog,
-		"routing":       cfg.Routing,
-		"fail_closed":   cfg.FailClosed,
-		"servers":       servers,
-		"known_tunnels": cfg.KnownTunnels(),
+		"config_path":           configPath,
+		"current":               cfg.Current,
+		"stack":                 cfg.Stack,
+		"network":               cfg.Network,
+		"dns":                   cfg.DNS,
+		"logging":               cfg.Logging,
+		"auto_reconnect":        cfg.AutoReconnect,
+		"auto_reconnect_policy": formatAutoReconnectPolicyView(cfg.AutoReconnectPolicy()),
+		"catalog":               cfg.Catalog,
+		"routing":               cfg.Routing,
+		"fail_closed":           cfg.FailClosed,
+		"servers":               servers,
+		"known_tunnels":         cfg.KnownTunnels(),
 	}
 }
 

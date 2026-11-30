@@ -539,6 +539,11 @@ func (a *App) runStop(args []string) int {
 		fmt.Fprintf(a.stderr, "stop failed: %v\n", err)
 		return 1
 	}
+	if selectionOptions.Server == "" {
+		if cfg, cerr := loadConfig(*configPath); cerr == nil {
+			_, _ = stopWatchdogFunc(cfg)
+		}
+	}
 
 	stoppedAny := false
 	for _, target := range targets {
