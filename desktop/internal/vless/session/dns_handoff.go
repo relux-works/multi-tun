@@ -2,14 +2,18 @@ package session
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
+	"time"
 
 	"multi-tun/desktop/internal/core/vpncore"
 	"multi-tun/desktop/internal/vless/config"
@@ -63,6 +67,8 @@ var (
 	restartWebKitNetworkingSession = func() {
 		_, _ = execCommand(killallPath, "-9", "com.apple.WebKit.Networking").CombinedOutput()
 	}
+	dnsHandoffGOOS              = runtime.GOOS
+	dnsHandoffCyclePauseSession = 200 * time.Millisecond
 )
 
 var (
@@ -118,6 +124,199 @@ func FlushWebKitNetworking(logPath string, maxLines int) {
 	restartWebKitNetworkingSession()
 	if strings.TrimSpace(logPath) != "" {
 		appendSessionLogPath(logPath, maxLines, logLevelInfo, "webkit_networking_flush_ok\n")
+	}
+}
+
+// SystemDNSHealResult summarizes one non-disruptive macOS system DNS recovery pass.
+type SystemDNSHealResult struct {
+	Applied bool
+	Method  string
+	Service string
+	Target  []string
+	Bounce  string
+}
+
+// CurrentServiceDNSServers inspects the active macOS DNS servers configured on
+// the named network service (e.g. "Wi-Fi").
+func CurrentServiceDNSServers(service string) ([]string, bool, error) {
+	return currentDNSServers(strings.TrimSpace(service))
+}
+
+var dnsHandoffBounceCandidates = []string{"8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "9.9.9.9"}
+
+func pickDNSHandoffBounceServer(target []string, routeExcludes []string) string {
+	targetSet := make(map[string]struct{}, len(target))
+	for _, s := range normalizeDNSServerList(target) {
+		targetSet[s] = struct{}{}
+	}
+	var excluded []netip.Prefix
+	for _, raw := range routeExcludes {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if pfx, err := netip.ParsePrefix(raw); err == nil {
+			excluded = append(excluded, pfx)
+			continue
+		}
+		if addr, err := netip.ParseAddr(raw); err == nil {
+			unmapped := addr.Unmap()
+			excluded = append(excluded, netip.PrefixFrom(unmapped, unmapped.BitLen()))
+		}
+	}
+	for _, cand := range dnsHandoffBounceCandidates {
+		if _, exists := targetSet[cand]; exists {
+			continue
+		}
+		addr, err := netip.ParseAddr(cand)
+		if err != nil {
+			continue
+		}
+		blocked := false
+		for _, pfx := range excluded {
+			if pfx.Contains(addr) {
+				blocked = true
+				break
+			}
+		}
+		if !blocked {
+			return cand
+		}
+	}
+	return ""
+}
+
+// HealSystemDNSHandoff repairs macOS system DNS resolution for an active TUN
+// session without restarting sing-box, bouncing utun, or dropping connections.
+//
+// It heals two failure modes:
+//  1. DNS handoff drift (another NE or Wi-Fi roam cleared/changed the service's
+//     DNS servers): re-applies current.DNSHandoffServers directly.
+//  2. Wedged mDNSResponder per-qname UDP querier socket (EAGAIN / errno 35 after
+//     an NETransparentProxyProvider / NEFlowDivert teardown such as toggling
+//     AdGuard DNS Protection): cycles the DNS service briefly through a safe,
+//     non-excluded public IPv4 bounce resolver (still captured inside utun by
+//     sing-box's hijack-dns rule so zero queries leak to LAN DHCP) and restores
+//     current.DNSHandoffServers, forcing configd -> mDNSResponder to conclude
+//     the stale DNS service and drop stranded UDP sockets.
+func HealSystemDNSHandoff(ctx context.Context, current CurrentSession, routeExcludes []string) (SystemDNSHealResult, error) {
+	if dnsHandoffGOOS != "darwin" {
+		return SystemDNSHealResult{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Pass maxLines=0 to appendSessionLogPath / privileged runners so live
+	// sing-box session log inodes are never rotated or unlinked mid-session.
+	logInfo := func(format string, args ...any) {
+		appendSessionLogPath(current.LogPath, 0, logLevelInfo, format, args...)
+	}
+	logWarn := func(format string, args ...any) {
+		appendSessionLogPath(current.LogPath, 0, logLevelWarn, format, args...)
+	}
+	pause := func() {
+		if dnsHandoffCyclePauseSession <= 0 {
+			return
+		}
+		t := time.NewTimer(dnsHandoffCyclePauseSession)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+		}
+	}
+
+	expected := normalizeDNSServerList(current.DNSHandoffServers)
+	if len(expected) == 0 {
+		flushMacOSDNSCacheSession()
+		logInfo("dns_self_heal_ok method=cache_flush\n")
+		return SystemDNSHealResult{Applied: true, Method: "cache_flush"}, nil
+	}
+
+	switch {
+	case current.DNSHandoffMode == dnsHandoffModeScutil || strings.TrimSpace(current.DNSHandoffServiceID) != "":
+		serviceID := strings.TrimSpace(current.DNSHandoffServiceID)
+		iface := strings.TrimSpace(current.DNSHandoffInterface)
+		if serviceID == "" || iface == "" {
+			flushMacOSDNSCacheSession()
+			logInfo("dns_self_heal_ok method=cache_flush reason=missing_scutil_target\n")
+			return SystemDNSHealResult{Applied: true, Method: "cache_flush", Target: expected}, nil
+		}
+		bounce := pickDNSHandoffBounceServer(expected, routeExcludes)
+		logInfo("dns_self_heal_begin method=scutil_cycle service_id=%s interface=%s bounce=%s target=%s\n", serviceID, iface, bounce, strings.Join(expected, ","))
+		if bounce != "" {
+			if err := runScutilPrivilegedSession(current.LaunchMode, current.LogPath, 0, buildScutilApplyInput(serviceID, iface, "", []string{bounce})); err != nil {
+				logWarn("dns_self_heal_failed method=scutil_cycle stage=bounce service_id=%s err=%v\n", serviceID, err)
+				return SystemDNSHealResult{}, err
+			}
+			pause()
+		}
+		if err := runScutilPrivilegedSession(current.LaunchMode, current.LogPath, 0, buildScutilApplyInput(serviceID, iface, "", expected)); err != nil {
+			logWarn("dns_self_heal_failed method=scutil_cycle stage=restore service_id=%s err=%v\n", serviceID, err)
+			return SystemDNSHealResult{}, err
+		}
+		flushMacOSDNSCacheSession()
+		logInfo("dns_self_heal_ok method=scutil_cycle service_id=%s bounce=%s target=%s\n", serviceID, bounce, strings.Join(expected, ","))
+		return SystemDNSHealResult{
+			Applied: true,
+			Method:  "scutil_cycle",
+			Service: serviceID,
+			Target:  expected,
+			Bounce:  bounce,
+		}, nil
+
+	case strings.TrimSpace(current.DNSHandoffService) != "":
+		service := strings.TrimSpace(current.DNSHandoffService)
+		actual, isAuto, readErr := currentDNSServers(service)
+		drifted := readErr == nil && (isAuto || !slices.Equal(normalizeDNSServerList(actual), expected))
+		if drifted {
+			logInfo("dns_self_heal_begin method=networksetup_reapply service=%s target=%s\n", service, strings.Join(expected, ","))
+			if err := setDNSServersPrivilegedSession(current.LaunchMode, current.LogPath, 0, service, expected); err != nil {
+				logWarn("dns_self_heal_failed method=networksetup_reapply service=%s err=%v\n", service, err)
+				return SystemDNSHealResult{}, err
+			}
+			flushMacOSDNSCacheSession()
+			logInfo("dns_self_heal_ok method=networksetup_reapply service=%s target=%s\n", service, strings.Join(expected, ","))
+			return SystemDNSHealResult{
+				Applied: true,
+				Method:  "networksetup_reapply",
+				Service: service,
+				Target:  expected,
+			}, nil
+		}
+
+		bounce := pickDNSHandoffBounceServer(expected, routeExcludes)
+		if bounce == "" {
+			flushMacOSDNSCacheSession()
+			logInfo("dns_self_heal_ok method=cache_flush service=%s reason=no_bounce_candidate\n", service)
+			return SystemDNSHealResult{Applied: true, Method: "cache_flush", Service: service, Target: expected}, nil
+		}
+		logInfo("dns_self_heal_begin method=networksetup_cycle service=%s bounce=%s target=%s\n", service, bounce, strings.Join(expected, ","))
+		if err := setDNSServersPrivilegedSession(current.LaunchMode, current.LogPath, 0, service, []string{bounce}); err != nil {
+			logWarn("dns_self_heal_failed method=networksetup_cycle stage=bounce service=%s err=%v\n", service, err)
+			return SystemDNSHealResult{}, err
+		}
+		pause()
+		// Always restore the configured target servers even if ctx canceled during pause.
+		if err := setDNSServersPrivilegedSession(current.LaunchMode, current.LogPath, 0, service, expected); err != nil {
+			logWarn("dns_self_heal_failed method=networksetup_cycle stage=restore service=%s err=%v\n", service, err)
+			return SystemDNSHealResult{}, err
+		}
+		flushMacOSDNSCacheSession()
+		logInfo("dns_self_heal_ok method=networksetup_cycle service=%s bounce=%s target=%s\n", service, bounce, strings.Join(expected, ","))
+		return SystemDNSHealResult{
+			Applied: true,
+			Method:  "networksetup_cycle",
+			Service: service,
+			Target:  expected,
+			Bounce:  bounce,
+		}, nil
+
+	default:
+		flushMacOSDNSCacheSession()
+		logInfo("dns_self_heal_ok method=cache_flush reason=no_handoff_service\n")
+		return SystemDNSHealResult{Applied: true, Method: "cache_flush", Target: expected}, nil
 	}
 }
 

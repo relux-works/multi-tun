@@ -13,8 +13,12 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,11 +29,12 @@ import (
 )
 
 const (
-	watchdogDaemonCommand = "_watchdog"
-	watchdogPIDFileName   = "watchdog-pid.json"
-	watchdogStateFileName = "watchdog-state.json"
-	watchdogLockFileName  = "watchdog.lock"
-	watchdogLogFileName   = "watchdog.log"
+	watchdogDaemonCommand    = "_watchdog"
+	watchdogPIDFileName      = "watchdog-pid.json"
+	watchdogStateFileName    = "watchdog-state.json"
+	watchdogLockFileName     = "watchdog.lock"
+	watchdogLogFileName      = "watchdog.log"
+	watchdogDNSProbeMaxHosts = 6
 )
 
 type watchdogProcessRecord struct {
@@ -41,7 +46,7 @@ type watchdogProcessRecord struct {
 }
 
 // Injectable seams so CLI unit tests never spawn real background watchdogs or
-// probe host interfaces.
+// probe host interfaces/resolvers.
 var (
 	ensureWatchdogRunningFunc = ensureWatchdogRunning
 	stopWatchdogFunc          = stopWatchdog
@@ -49,7 +54,16 @@ var (
 		var d net.Dialer
 		return d.DialContext(ctx, network, address)
 	}
-	watchdogInterfaceHealthFunc = checkInterfaceUpWithIPv4
+	watchdogInterfaceHealthFunc   = checkInterfaceUpWithIPv4
+	watchdogGOOS                  = runtime.GOOS
+	watchdogNowFunc               = func() time.Time { return time.Now().UTC() }
+	watchdogDNSProbeInterval      = 15 * time.Second
+	watchdogDNSProbeTimeout       = 3 * time.Second
+	watchdogCurrentDNSServersFunc = session.CurrentServiceDNSServers
+	watchdogResolveIPFunc         = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	}
+	watchdogHealSystemDNSFunc = session.HealSystemDNSHandoff
 )
 
 func watchdogPIDPath(cacheDir string) string {
@@ -164,8 +178,13 @@ func (a *App) runWatchdog(args []string) int {
 				if m.CurrentBackoff != "" {
 					backoff = m.CurrentBackoff
 				}
-				fmt.Fprintf(a.stdout, "  %-22s auto_reconnect=%-5t healthy=%-5t failures=%d reconnects=%d/%d backoff=%s\n",
-					m.Selector, m.AutoReconnect, m.Healthy, m.ConsecutiveFailures, m.ReconnectSuccesses, m.ReconnectAttempts, backoff)
+				if m.DNSHealAttempts > 0 {
+					fmt.Fprintf(a.stdout, "  %-22s auto_reconnect=%-5t healthy=%-5t failures=%d reconnects=%d/%d dns_heals=%d/%d backoff=%s\n",
+						m.Selector, m.AutoReconnect, m.Healthy, m.ConsecutiveFailures, m.ReconnectSuccesses, m.ReconnectAttempts, m.DNSHealSuccesses, m.DNSHealAttempts, backoff)
+				} else {
+					fmt.Fprintf(a.stdout, "  %-22s auto_reconnect=%-5t healthy=%-5t failures=%d reconnects=%d/%d backoff=%s\n",
+						m.Selector, m.AutoReconnect, m.Healthy, m.ConsecutiveFailures, m.ReconnectSuccesses, m.ReconnectAttempts, backoff)
+				}
 			}
 		}
 		return 0
@@ -363,6 +382,13 @@ func (a *App) runWatchdogLoop(args []string, daemonMode bool) int {
 			}
 			return checkTunnelMemberHealth(ctx, liveCfg, member, cursor)
 		},
+		SelfHeal: func(ctx context.Context, member stack.MemberState, reason string) (stack.SelfHealResult, error) {
+			liveCfg, lerr := loadConfig(resolvedPath)
+			if lerr != nil {
+				liveCfg = cfg
+			}
+			return healTunnelMemberDNS(ctx, liveCfg, member)
+		},
 		OnOverlayReconnected: func(member stack.MemberState) {
 			liveCfg, lerr := loadConfig(resolvedPath)
 			if lerr != nil {
@@ -454,7 +480,13 @@ func checkTunnelMemberHealth(ctx context.Context, cfg config.ProjectConfig, memb
 		})
 		if err == nil {
 			engineType := effective.EngineType()
+			var (
+				curSession        session.CurrentSession
+				hasCurrentSession bool
+			)
 			if cur, loadErr := session.LoadCurrent(effective.CacheDir); loadErr == nil && (member.SessionID == "" || cur.ID == member.SessionID) {
+				curSession = cur
+				hasCurrentSession = true
 				if strings.TrimSpace(cur.Engine) != "" {
 					engineType = cur.Engine
 				}
@@ -497,9 +529,195 @@ func checkTunnelMemberHealth(ctx context.Context, cfg config.ProjectConfig, memb
 				}
 				_ = conn.Close()
 			}
+			// Verify macOS system DNS handoff integrity and live resolution of
+			// critical egress hosts on active TUN sessions so wedged
+			// mDNSResponder UDP sockets (e.g. EAGAIN after AdGuard NE restart)
+			// or State:/Network/Global/DNS drift are detected and self-healed.
+			if hasCurrentSession && curSession.Mode == config.RenderModeTun && len(curSession.DNSHandoffServers) > 0 {
+				now := watchdogNowFunc()
+				due := cursor == nil || cursor.ForceDNSProbe || cursor.LastDNSProbeAt.IsZero() || now.Sub(cursor.LastDNSProbeAt) >= watchdogDNSProbeInterval
+				if due {
+					dnsRes := checkEgressSystemDNSHealth(ctx, effective, curSession)
+					if !dnsRes.Healthy {
+						// Leave LastDNSProbeAt cleared so consecutive ticks re-probe
+						// immediately without resetting ConsecutiveFailures.
+						if cursor != nil {
+							cursor.LastDNSProbeAt = time.Time{}
+						}
+						return dnsRes
+					}
+					if cursor != nil {
+						cursor.LastDNSProbeAt = now
+					}
+				}
+			}
 		}
 	}
 	return stack.HealthResult{Healthy: true}
+}
+
+func normalizeDNSIPv4List(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, raw := range values {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			continue
+		}
+		unmapped := addr.Unmap()
+		if !unmapped.Is4() {
+			continue
+		}
+		s := unmapped.String()
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+// criticalDNSProbeHosts returns one concrete multi-label hostname per enabled
+// fail_closed service (e.g. daily-cloudcode-pa.googleapis.com, api.anthropic.com,
+// chatgpt.com) so system DNS probes catch per-qname wedged mDNSResponder
+// queriers on high-frequency protected agent endpoints.
+func criticalDNSProbeHosts(cfg config.ProjectConfig, limit int, fallbackDefault bool) []string {
+	seen := map[string]struct{}{}
+	var hosts []string
+	if policy, err := cfg.FailClosedPolicy(); err == nil && policy.Enabled {
+		for _, svc := range policy.Services {
+			picked := ""
+			for _, candidate := range append(append([]string(nil), svc.Hosts...), svc.Domains...) {
+				norm := normalizeProbeDomain(candidate)
+				if norm == "" || strings.HasPrefix(norm, "*") {
+					continue
+				}
+				picked = norm
+				break
+			}
+			if picked == "" {
+				continue
+			}
+			if _, dup := seen[picked]; dup {
+				continue
+			}
+			seen[picked] = struct{}{}
+			hosts = append(hosts, picked)
+		}
+	}
+	sort.Strings(hosts)
+	if len(hosts) == 0 && fallbackDefault {
+		return []string{"cloudflare.com"}
+	}
+	if limit > 0 && len(hosts) > limit {
+		hosts = hosts[:limit]
+	}
+	return hosts
+}
+
+func checkEgressSystemDNSHealth(ctx context.Context, effective config.ProjectConfig, cur session.CurrentSession) stack.HealthResult {
+	expected := normalizeDNSIPv4List(cur.DNSHandoffServers)
+	if watchdogGOOS == "darwin" &&
+		(cur.DNSHandoffMode == "networksetup" || (cur.DNSHandoffMode == "" && strings.TrimSpace(cur.DNSHandoffService) != "")) &&
+		strings.TrimSpace(cur.DNSHandoffService) != "" &&
+		len(expected) > 0 &&
+		watchdogCurrentDNSServersFunc != nil {
+		service := strings.TrimSpace(cur.DNSHandoffService)
+		if actual, isAuto, err := watchdogCurrentDNSServersFunc(service); err == nil {
+			if isAuto || !slices.Equal(normalizeDNSIPv4List(actual), expected) {
+				return stack.HealthResult{
+					Healthy:        false,
+					Immediate:      false,
+					SelfHealable:   true,
+					PartialFailure: false,
+					Reason:         "dns_handoff_drift:" + service,
+				}
+			}
+		}
+	}
+
+	if watchdogResolveIPFunc == nil {
+		return stack.HealthResult{Healthy: true}
+	}
+	hosts := criticalDNSProbeHosts(effective, watchdogDNSProbeMaxHosts, true)
+	if len(hosts) == 0 {
+		return stack.HealthResult{Healthy: true}
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, watchdogDNSProbeTimeout)
+	defer cancel()
+
+	var (
+		mu             sync.Mutex
+		wg             sync.WaitGroup
+		failedHosts    []string
+		succeededCount int
+	)
+	for _, host := range hosts {
+		h := host
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			addrs, err := watchdogResolveIPFunc(probeCtx, h)
+			mu.Lock()
+			if err != nil || len(addrs) == 0 {
+				failedHosts = append(failedHosts, h)
+			} else {
+				succeededCount++
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	if len(failedHosts) == 0 {
+		return stack.HealthResult{Healthy: true}
+	}
+	sort.Strings(failedHosts)
+	return stack.HealthResult{
+		Healthy:        false,
+		Immediate:      false,
+		SelfHealable:   true,
+		PartialFailure: succeededCount > 0,
+		Reason:         "system_dns_probe_failed:" + failedHosts[0],
+	}
+}
+
+func healTunnelMemberDNS(ctx context.Context, cfg config.ProjectConfig, member stack.MemberState) (stack.SelfHealResult, error) {
+	if member.Spec.Role != "egress" || watchdogHealSystemDNSFunc == nil {
+		return stack.SelfHealResult{}, nil
+	}
+	effective, _, err := cfg.Effective(config.SelectionOptions{
+		Server:              member.Spec.Server,
+		Profile:             member.Spec.Profile,
+		AllowMissingProfile: true,
+	})
+	if err != nil {
+		return stack.SelfHealResult{}, err
+	}
+	cur, err := session.LoadCurrent(effective.CacheDir)
+	if err != nil {
+		return stack.SelfHealResult{}, err
+	}
+	if member.SessionID != "" && cur.ID != member.SessionID {
+		return stack.SelfHealResult{}, nil
+	}
+	excludes := append([]string(nil), effective.TunRouteExcludeAddresses()...)
+	if directExcl := strings.TrimSpace(effective.DirectResolver().RouteExcludeCIDR); directExcl != "" {
+		excludes = append(excludes, directExcl)
+	}
+	res, err := watchdogHealSystemDNSFunc(ctx, cur, excludes)
+	if err != nil {
+		return stack.SelfHealResult{}, err
+	}
+	return stack.SelfHealResult{
+		Applied: res.Applied,
+		Method:  res.Method,
+	}, nil
 }
 
 func acquireWatchdogSingletonLock(cacheDir string) (func(), error) {

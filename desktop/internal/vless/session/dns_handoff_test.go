@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"multi-tun/desktop/internal/vless/config"
 )
@@ -356,6 +358,147 @@ func TestSystemDNSHandoffWebKitNetworkingFlush(t *testing.T) {
 		}
 		if strings.Contains(string(logBytes), "webkit_networking_flush_ok") {
 			t.Fatalf("unexpected webkit_networking_flush_ok when disabled:\n%s", string(logBytes))
+		}
+	})
+}
+
+func TestHealSystemDNSHandoff(t *testing.T) {
+	stubHealEnv := func(t *testing.T) {
+		t.Helper()
+		stubDNSHandoffHost(t)
+		prevGOOS, prevPause := dnsHandoffGOOS, dnsHandoffCyclePauseSession
+		dnsHandoffGOOS = "darwin"
+		dnsHandoffCyclePauseSession = 0
+		t.Cleanup(func() {
+			dnsHandoffGOOS = prevGOOS
+			dnsHandoffCyclePauseSession = prevPause
+		})
+	}
+
+	t.Run("networksetup_drift_reapplies_directly", func(t *testing.T) {
+		stubHealEnv(t)
+		networkDNSServersSession = func(service string) ([]byte, error) {
+			return []byte("There aren't any DNS Servers set on Wi-Fi.\n"), nil
+		}
+		var calls [][]string
+		setDNSServersPrivilegedSession = func(launchMode, logPath string, maxLines int, service string, servers []string) error {
+			if maxLines != 0 {
+				t.Fatalf("expected maxLines=0 to protect live log inode, got %d", maxLines)
+			}
+			calls = append(calls, append([]string(nil), servers...))
+			return nil
+		}
+		flushed := 0
+		flushMacOSDNSCacheSession = func() { flushed++ }
+
+		cur, _ := dnsHandoffFixture(t, false)
+		cur.DNSHandoffMode = dnsHandoffModeFallback
+		cur.DNSHandoffService = "Wi-Fi"
+		cur.DNSHandoffServers = []string{"8.8.4.4"}
+
+		res, err := HealSystemDNSHandoff(context.Background(), cur, nil)
+		if err != nil {
+			t.Fatalf("HealSystemDNSHandoff() error = %v", err)
+		}
+		if !res.Applied || res.Method != "networksetup_reapply" || res.Bounce != "" || flushed != 1 {
+			t.Fatalf("unexpected heal result: %+v flushed=%d", res, flushed)
+		}
+		if len(calls) != 1 || !slices.Equal(calls[0], []string{"8.8.4.4"}) {
+			t.Fatalf("setDNS calls = %v, want [[8.8.4.4]]", calls)
+		}
+	})
+
+	t.Run("networksetup_wedged_cycles_non_excluded_bounce_and_restores", func(t *testing.T) {
+		stubHealEnv(t)
+		networkDNSServersSession = func(service string) ([]byte, error) {
+			return []byte("8.8.4.4\n"), nil
+		}
+		var calls [][]string
+		setDNSServersPrivilegedSession = func(launchMode, logPath string, maxLines int, service string, servers []string) error {
+			calls = append(calls, append([]string(nil), servers...))
+			return nil
+		}
+		flushed := 0
+		flushMacOSDNSCacheSession = func() { flushed++ }
+
+		cur, _ := dnsHandoffFixture(t, false)
+		cur.DNSHandoffMode = dnsHandoffModeFallback
+		cur.DNSHandoffService = "Wi-Fi"
+		cur.DNSHandoffServers = []string{"8.8.4.4"}
+
+		// Exclude 8.8.8.8/32 so bounce skips 8.8.8.8 and picks 1.1.1.1 (zero DNS leak!).
+		res, err := HealSystemDNSHandoff(context.Background(), cur, []string{"8.8.8.8/32"})
+		if err != nil {
+			t.Fatalf("HealSystemDNSHandoff() error = %v", err)
+		}
+		if !res.Applied || res.Method != "networksetup_cycle" || res.Bounce != "1.1.1.1" || flushed != 1 {
+			t.Fatalf("unexpected heal result: %+v flushed=%d", res, flushed)
+		}
+		if len(calls) != 2 || !slices.Equal(calls[0], []string{"1.1.1.1"}) || !slices.Equal(calls[1], []string{"8.8.4.4"}) {
+			t.Fatalf("setDNS calls = %v, want [[1.1.1.1] [8.8.4.4]]", calls)
+		}
+		logBytes, err := os.ReadFile(cur.LogPath)
+		if err != nil || !strings.Contains(string(logBytes), "dns_self_heal_ok method=networksetup_cycle") {
+			t.Fatalf("expected dns_self_heal_ok in session log, err=%v log=%s", err, string(logBytes))
+		}
+	})
+
+	t.Run("networksetup_cycle_restores_even_on_context_cancel", func(t *testing.T) {
+		stubHealEnv(t)
+		dnsHandoffCyclePauseSession = 5 * time.Millisecond
+		networkDNSServersSession = func(service string) ([]byte, error) {
+			return []byte("8.8.4.4\n"), nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		var calls [][]string
+		setDNSServersPrivilegedSession = func(launchMode, logPath string, maxLines int, service string, servers []string) error {
+			calls = append(calls, append([]string(nil), servers...))
+			if len(calls) == 1 {
+				cancel()
+			}
+			return nil
+		}
+		flushMacOSDNSCacheSession = func() {}
+
+		cur, _ := dnsHandoffFixture(t, false)
+		cur.DNSHandoffMode = dnsHandoffModeFallback
+		cur.DNSHandoffService = "Wi-Fi"
+		cur.DNSHandoffServers = []string{"8.8.4.4"}
+
+		res, err := HealSystemDNSHandoff(ctx, cur, nil)
+		if err != nil {
+			t.Fatalf("HealSystemDNSHandoff() error = %v", err)
+		}
+		if !res.Applied || len(calls) != 2 || !slices.Equal(calls[1], []string{"8.8.4.4"}) {
+			t.Fatalf("must unconditionally restore target servers after bounce; res=%+v calls=%v", res, calls)
+		}
+	})
+
+	t.Run("scutil_cycle_bounces_and_restores", func(t *testing.T) {
+		stubHealEnv(t)
+		var scutilInputs []string
+		runScutilPrivilegedSession = func(launchMode, logPath string, maxLines int, stdinData string) error {
+			scutilInputs = append(scutilInputs, stdinData)
+			return nil
+		}
+		flushed := 0
+		flushMacOSDNSCacheSession = func() { flushed++ }
+
+		cur, _ := dnsHandoffFixture(t, false)
+		cur.DNSHandoffMode = dnsHandoffModeScutil
+		cur.DNSHandoffServiceID = "TEST-SERVICE-ID"
+		cur.DNSHandoffInterface = "utun233"
+		cur.DNSHandoffServers = []string{"8.8.4.4"}
+
+		res, err := HealSystemDNSHandoff(context.Background(), cur, nil)
+		if err != nil {
+			t.Fatalf("HealSystemDNSHandoff() scutil error = %v", err)
+		}
+		if !res.Applied || res.Method != "scutil_cycle" || res.Bounce != "8.8.8.8" || flushed != 1 {
+			t.Fatalf("unexpected scutil heal result: %+v flushed=%d", res, flushed)
+		}
+		if len(scutilInputs) != 2 || !strings.Contains(scutilInputs[0], "ServerAddresses * 8.8.8.8") || !strings.Contains(scutilInputs[1], "ServerAddresses * 8.8.4.4") {
+			t.Fatalf("unexpected scutil inputs: %#v", scutilInputs)
 		}
 	})
 }

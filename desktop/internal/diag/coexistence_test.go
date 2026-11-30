@@ -615,3 +615,61 @@ func TestCoexistenceTextSanitizationAndJSONRoundTrip(t *testing.T) {
 		t.Fatalf("coexistence lost in JSON round-trip: %+v", decoded.Coexistence)
 	}
 }
+
+func TestEvaluateCoexistenceDNSHandoffDriftAndWedgedResolver(t *testing.T) {
+	t.Run("dns-handoff-drift-marks-fail", func(t *testing.T) {
+		h := EvaluateCoexistence(CoexistenceSnapshot{
+			Available:            true,
+			DNSHandoffActive:     true,
+			DNSHandoffService:    "Wi-Fi",
+			DNSHandoffExpected:   []string{"8.8.4.4"},
+			DNSHandoffActualAuto: true,
+		})
+		if !h.DNSHandoffDrifted || h.DNSHandoffService != "Wi-Fi" {
+			t.Fatalf("expected DNSHandoffDrifted=true, got %+v", h)
+		}
+		if len(h.Findings) != 1 || h.Findings[0].Code != FindingDNSHandoffDrift || h.Findings[0].Severity != "fail" {
+			t.Fatalf("expected fail dns_handoff_drift finding, got %+v", h.Findings)
+		}
+		d := healthyDeps()
+		d.Coexistence = func(context.Context) CoexistenceHealth { return h }
+		r := Doctor(context.Background(), d)
+		if r.Healthy || r.Verdict != "unhealthy" {
+			t.Fatalf("expected unhealthy doctor verdict on DNS handoff drift, got %+v", r)
+		}
+	})
+
+	t.Run("wedged-critical-host-partial-dns-failure", func(t *testing.T) {
+		h := EvaluateCoexistence(CoexistenceSnapshot{
+			Available:           true,
+			SystemExtensionsRaw: sampleSysExtOutput,
+			DNSHandoffActive:    true,
+			DNSHandoffService:   "Wi-Fi",
+			DNSHandoffExpected:  []string{"8.8.4.4"},
+			DNSHandoffActual:    []string{"8.8.4.4"},
+			CriticalHostProbes: map[string][]netip.Addr{
+				"api.example.test":    nil,
+				"other.example.test":  {netip.MustParseAddr("198.51.100.10")},
+			},
+		})
+		if h.DNSHandoffDrifted {
+			t.Fatalf("unexpected DNSHandoffDrifted=true when actual matches expected: %+v", h)
+		}
+		if len(h.UnresolvedCriticalHosts) != 1 || h.UnresolvedCriticalHosts[0] != "api.example.test" {
+			t.Fatalf("UnresolvedCriticalHosts = %v, want [api.example.test]", h.UnresolvedCriticalHosts)
+		}
+		found := false
+		for _, f := range h.Findings {
+			if f.Code == FindingDNSResolverWedged && f.Severity == "fail" && strings.Contains(f.Detail, "EAGAIN") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected fail dns_resolver_wedged finding mentioning EAGAIN, got %+v", h.Findings)
+		}
+		text := FormatCoexistenceText(&h)
+		if !strings.Contains(text, "Coexistence DNS:") || !strings.Contains(text, "api.example.test") {
+			t.Fatalf("expected Coexistence DNS summary line in text:\n%s", text)
+		}
+	})
+}

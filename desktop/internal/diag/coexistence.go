@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,8 @@ const (
 	FindingAdGuardDNSProxyConflict     = "adguard_dns_proxy_conflict"
 	FindingAdGuardSafariDoubleFilter   = "adguard_safari_double_filtering"
 	FindingAdGuardPACConflict          = "adguard_pac_conflict"
+	FindingDNSHandoffDrift             = "dns_handoff_drift"
+	FindingDNSResolverWedged           = "dns_resolver_wedged"
 )
 
 // GenericCanaryDNSBlockDomain is a vendor-neutral ad-tracker domain included in
@@ -77,11 +80,16 @@ type CoexistenceFinding struct {
 // CoexistenceHealth reports third-party macOS Network Extensions and content
 // filter coexistence posture alongside TunWave.
 type CoexistenceHealth struct {
-	Available         bool                   `json:"available"`
-	NetworkExtensions []NetworkExtensionInfo `json:"network_extensions,omitempty"`
-	AdGuard           *AdGuardCoexistence    `json:"adguard,omitempty"`
-	Findings          []CoexistenceFinding   `json:"findings,omitempty"`
-	Error             string                 `json:"error,omitempty"`
+	Available               bool                   `json:"available"`
+	NetworkExtensions       []NetworkExtensionInfo `json:"network_extensions,omitempty"`
+	AdGuard                 *AdGuardCoexistence    `json:"adguard,omitempty"`
+	DNSHandoffService       string                 `json:"dns_handoff_service,omitempty"`
+	DNSHandoffExpected      []string               `json:"dns_handoff_expected,omitempty"`
+	DNSHandoffActual        []string               `json:"dns_handoff_actual,omitempty"`
+	DNSHandoffDrifted       bool                   `json:"dns_handoff_drifted,omitempty"`
+	UnresolvedCriticalHosts []string               `json:"unresolved_critical_hosts,omitempty"`
+	Findings                []CoexistenceFinding   `json:"findings,omitempty"`
+	Error                   string                 `json:"error,omitempty"`
 }
 
 // AdGuardFilteredApp captures one process-filtering rule entry from AdGuard's
@@ -128,6 +136,15 @@ type CoexistenceSnapshot struct {
 	CanaryResolvedLive bool
 	// ExtraAgentTargets allows callers to include fail-closed service names/processes.
 	ExtraAgentTargets []string
+	// Active TUN DNS handoff posture (optional; populated when an egress TUN
+	// session is live so doctor can detect macOS DNS handoff drift or a wedged
+	// mDNSResponder UDP querier socket after a Network Extension toggle).
+	DNSHandoffActive     bool
+	DNSHandoffService    string
+	DNSHandoffExpected   []string
+	DNSHandoffActual     []string
+	DNSHandoffActualAuto bool
+	CriticalHostProbes   map[string][]netip.Addr
 }
 
 var protectedTunnelTokens = []string{
@@ -998,6 +1015,8 @@ func EvaluateCoexistence(snap CoexistenceSnapshot) CoexistenceHealth {
 		adguardInstalled = true
 	}
 
+	evaluateDNSHandoffAndCriticalHosts(&h, snap, adguardInstalled)
+
 	if !adguardInstalled {
 		return h
 	}
@@ -1179,6 +1198,14 @@ func FormatCoexistenceText(c *CoexistenceHealth) string {
 			fmt.Fprintf(&b, "  adguard prefs error: %s\n", clean(ag.Error, 256))
 		}
 	}
+	if c.DNSHandoffDrifted || len(c.UnresolvedCriticalHosts) > 0 {
+		fmt.Fprintf(&b, "Coexistence DNS: handoff_drifted=%t service=%s expected=[%s] actual=[%s] unresolved_critical=[%s]\n",
+			c.DNSHandoffDrifted,
+			clean(c.DNSHandoffService, 64),
+			clean(strings.Join(c.DNSHandoffExpected, ","), 128),
+			clean(strings.Join(c.DNSHandoffActual, ","), 128),
+			clean(strings.Join(c.UnresolvedCriticalHosts, ", "), 256))
+	}
 	for _, f := range c.Findings {
 		fmt.Fprintf(&b, "  coexistence [%s] %s: %s\n", clean(f.Severity, 8), clean(f.Code, 64), clean(f.Detail, 320))
 		if f.Remediation != "" {
@@ -1186,4 +1213,99 @@ func FormatCoexistenceText(c *CoexistenceHealth) string {
 		}
 	}
 	return b.String()
+}
+
+func normalizeCoexistenceIPv4(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, raw := range values {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			continue
+		}
+		u := addr.Unmap()
+		if !u.Is4() {
+			continue
+		}
+		s := u.String()
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func evaluateDNSHandoffAndCriticalHosts(h *CoexistenceHealth, snap CoexistenceSnapshot, adguardInstalled bool) {
+	if snap.DNSHandoffActive && len(snap.DNSHandoffExpected) > 0 {
+		expected := normalizeCoexistenceIPv4(snap.DNSHandoffExpected)
+		actual := normalizeCoexistenceIPv4(snap.DNSHandoffActual)
+		h.DNSHandoffService = clean(snap.DNSHandoffService, 64)
+		h.DNSHandoffExpected = expected
+		if snap.DNSHandoffActualAuto {
+			h.DNSHandoffActual = []string{"automatic"}
+		} else if len(actual) > 0 {
+			h.DNSHandoffActual = actual
+		}
+		if len(expected) > 0 && (snap.DNSHandoffActualAuto || (len(actual) > 0 && !slices.Equal(actual, expected))) {
+			h.DNSHandoffDrifted = true
+			actualLabel := "automatic"
+			if !snap.DNSHandoffActualAuto {
+				actualLabel = strings.Join(actual, ",")
+			}
+			serviceLabel := h.DNSHandoffService
+			if serviceLabel == "" {
+				serviceLabel = "system"
+			}
+			h.Findings = append(h.Findings, CoexistenceFinding{
+				Code:        FindingDNSHandoffDrift,
+				Severity:    "fail",
+				Detail:      fmt.Sprintf("Active TUN DNS handoff on %s drifted (expected [%s], actual [%s])", serviceLabel, strings.Join(expected, ","), actualLabel),
+				Remediation: "Re-apply DNS handoff via 'tun-wave up <egress>' or enable per-tunnel auto_reconnect so TunWave watchdog self-heals macOS DNS drift automatically.",
+			})
+		}
+	}
+
+	if len(snap.CriticalHostProbes) == 0 {
+		return
+	}
+	var unresolved []string
+	resolved := 0
+	for host, addrs := range snap.CriticalHostProbes {
+		cHost := clean(host, 160)
+		if cHost == "" {
+			continue
+		}
+		if len(addrs) == 0 {
+			unresolved = append(unresolved, cHost)
+		} else {
+			resolved++
+		}
+	}
+	if len(unresolved) == 0 {
+		return
+	}
+	sort.Strings(unresolved)
+	h.UnresolvedCriticalHosts = unresolved
+
+	var detail string
+	if resolved > 0 {
+		detail = fmt.Sprintf("System DNS failed for critical host(s) [%s] while other critical hosts resolved; this matches a wedged mDNSResponder UDP querier socket (EAGAIN) after a Network Extension restart", strings.Join(unresolved, ", "))
+		if adguardInstalled {
+			detail += " (e.g. toggling AdGuard DNS Protection / protection)"
+		}
+	} else {
+		detail = fmt.Sprintf("System DNS failed for all probed critical host(s) [%s] on active TUN session", strings.Join(unresolved, ", "))
+	}
+	h.Findings = append(h.Findings, CoexistenceFinding{
+		Code:        FindingDNSResolverWedged,
+		Severity:    "fail",
+		Detail:      detail,
+		Remediation: "Flush/cycle macOS DNS (dscacheutil -flushcache && sudo killall -HUP mDNSResponder, or bounce Wi-Fi DNS handoff) or enable per-tunnel auto_reconnect so TunWave watchdog runs non-disruptive DNS self-heal automatically.",
+	})
 }

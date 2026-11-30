@@ -25,9 +25,17 @@ type MonitorPolicy struct {
 
 // HealthResult summarizes one health check pass for a single tunnel member.
 type HealthResult struct {
-	Healthy   bool
-	Immediate bool   // true for confirmed process death or fatal session termination
-	Reason    string // concise machine/human failure reason
+	Healthy        bool
+	Immediate      bool   // true for confirmed process death or fatal session termination
+	SelfHealable   bool   // true when a non-disruptive recovery (e.g. macOS DNS handoff heal) should run before tunnel reconnect
+	PartialFailure bool   // true when only a subset of DNS probes failed while other critical hosts resolved cleanly
+	Reason         string // concise machine/human failure reason
+}
+
+// SelfHealResult summarizes one non-disruptive self-healing attempt.
+type SelfHealResult struct {
+	Applied bool
+	Method  string
 }
 
 // MemberMonitorStatus captures observable per-tunnel monitor & backoff state.
@@ -42,11 +50,15 @@ type MemberMonitorStatus struct {
 	ConsecutiveFailures int          `json:"consecutive_failures"`
 	ReconnectAttempts   int          `json:"reconnect_attempts"`
 	ReconnectSuccesses  int          `json:"reconnect_successes"`
+	DNSHealAttempts     int          `json:"dns_heal_attempts,omitempty"`
+	DNSHealSuccesses    int          `json:"dns_heal_successes,omitempty"`
 	CurrentBackoff      string       `json:"current_backoff,omitempty"`
 	NextRetryAt         time.Time    `json:"next_retry_at,omitempty"`
 	HealthySince        time.Time    `json:"healthy_since,omitempty"`
 	LastCheckAt         time.Time    `json:"last_check_at,omitempty"`
 	LastReconnectAt     time.Time    `json:"last_reconnect_at,omitempty"`
+	LastDNSHealAt       time.Time    `json:"last_dns_heal_at,omitempty"`
+	LastDNSHealReason   string       `json:"last_dns_heal_reason,omitempty"`
 	LastReason          string       `json:"last_reason,omitempty"`
 	LastError           string       `json:"last_error,omitempty"`
 
@@ -55,6 +67,7 @@ type MemberMonitorStatus struct {
 	logOffset         int64
 	sidecarLogSession string
 	sidecarLogOffset  int64
+	lastDNSProbeAt    time.Time
 }
 
 // WatchdogSnapshot is persisted atomically (mode 0600) so `tun-wave watchdog status`
@@ -82,6 +95,8 @@ type MonitorOptions struct {
 	Policy                 func() MonitorPolicy
 	IsAutoReconnectEnabled func(selector string) bool
 	HealthCheck            func(ctx context.Context, member MemberState, cursor *LogCursor) HealthResult
+	SelfHeal               func(ctx context.Context, member MemberState, reason string) (SelfHealResult, error)
+	SelfHealCooldown       time.Duration
 	OnOverlayReconnected   func(MemberState)
 	Log                    io.Writer
 	Now                    func() time.Time
@@ -91,12 +106,15 @@ type MonitorOptions struct {
 
 // LogCursor tracks the byte offset of a session log (and optional sidecar log)
 // for a single SessionID so log-based disconnect detection only examines newly
-// appended bytes without re-scanning historical lines.
+// appended bytes without re-scanning historical lines, along with DNS probe
+// cadence timestamps.
 type LogCursor struct {
 	SessionID        string
 	Offset           int64
 	SidecarSessionID string
 	SidecarOffset    int64
+	LastDNSProbeAt   time.Time
+	ForceDNSProbe    bool
 }
 
 // Monitor supervises tracked tunnels independently, reconnecting only failed
@@ -230,11 +248,73 @@ func (m *Monitor) CheckOnce(ctx context.Context) (bool, error) {
 			Offset:           st.logOffset,
 			SidecarSessionID: st.sidecarLogSession,
 			SidecarOffset:    st.sidecarLogOffset,
+			LastDNSProbeAt:   st.lastDNSProbeAt,
 		}
 		m.mu.Unlock()
 
 		health := m.opts.HealthCheck(ctx, member, &cursor)
 		now = m.opts.Now()
+
+		// Stage 1: attempt non-disruptive self-heal (e.g. macOS DNS handoff
+		// re-apply or bounce-and-restore to clear wedged mDNSResponder UDP
+		// sockets) before counting failures or dropping live connections.
+		partialResolvedKeepTunnel := false
+		if !health.Healthy && health.SelfHealable && autoEnabled && m.opts.SelfHeal != nil {
+			cooldown := m.opts.SelfHealCooldown
+			if cooldown <= 0 {
+				cooldown = 45 * time.Second
+			}
+			var (
+				canHeal     bool
+				healAttempt int
+			)
+			m.mu.Lock()
+			st = m.ensureMemberStateLocked(member)
+			canHeal = st.LastDNSHealAt.IsZero() || now.Sub(st.LastDNSHealAt) >= cooldown
+			if canHeal {
+				st.DNSHealAttempts++
+				healAttempt = st.DNSHealAttempts
+				st.LastDNSHealAt = now
+				st.LastDNSHealReason = health.Reason
+			}
+			m.mu.Unlock()
+
+			if canHeal {
+				m.logf("dns_self_heal_attempt tunnel=%s attempt=%d reason=%q", selector, healAttempt, health.Reason)
+				healRes, healErr := m.opts.SelfHeal(ctx, member, health.Reason)
+				if healErr != nil {
+					m.logf("dns_self_heal_failed tunnel=%s attempt=%d reason=%q err=%v", selector, healAttempt, health.Reason, healErr)
+				} else if healRes.Applied {
+					cursor.ForceDNSProbe = true
+					recheck := m.opts.HealthCheck(ctx, member, &cursor)
+					cursor.ForceDNSProbe = false
+					now = m.opts.Now()
+					if recheck.Healthy {
+						m.mu.Lock()
+						st = m.ensureMemberStateLocked(member)
+						st.DNSHealSuccesses++
+						m.mu.Unlock()
+						m.logf("dns_self_heal_ok tunnel=%s method=%s reason=%q", selector, healRes.Method, health.Reason)
+						health = recheck
+					} else if recheck.PartialFailure {
+						// Other critical hosts resolve cleanly after a fresh DNS
+						// handoff cycle; do not flap a healthy tunnel for a single
+						// remote host outage.
+						m.logf("dns_self_heal_partial_unresolved tunnel=%s method=%s reason=%q action=keep_tunnel", selector, healRes.Method, recheck.Reason)
+						partialResolvedKeepTunnel = true
+						health = HealthResult{Healthy: true}
+					} else {
+						m.logf("dns_self_heal_unhealed tunnel=%s method=%s reason=%q", selector, healRes.Method, recheck.Reason)
+						health = recheck
+					}
+				}
+			} else if health.PartialFailure {
+				// Cooldown active and other critical hosts still resolve through
+				// the tunnel; keep the tunnel up until the next cooldown window.
+				partialResolvedKeepTunnel = true
+				health = HealthResult{Healthy: true}
+			}
+		}
 
 		// Update health state and decide whether to reconnect under m.mu.
 		shouldReconnect := false
@@ -247,13 +327,16 @@ func (m *Monitor) CheckOnce(ctx context.Context) (bool, error) {
 		st.logOffset = cursor.Offset
 		st.sidecarLogSession = cursor.SidecarSessionID
 		st.sidecarLogOffset = cursor.SidecarOffset
+		st.lastDNSProbeAt = cursor.LastDNSProbeAt
 		st.LastCheckAt = now
 
 		if health.Healthy {
 			st.Healthy = true
 			st.ConsecutiveFailures = 0
-			st.LastReason = ""
-			st.LastError = ""
+			if !partialResolvedKeepTunnel {
+				st.LastReason = ""
+				st.LastError = ""
+			}
 			st.NextRetryAt = time.Time{}
 			if st.HealthySince.IsZero() {
 				st.HealthySince = now
@@ -343,11 +426,12 @@ func (m *Monitor) CheckOnce(ctx context.Context) (bool, error) {
 			st.NextRetryAt = time.Time{}
 			st.LastError = ""
 			st.LastReason = ""
-			// Reset log cursors so the newly started session starts clean.
+			// Reset log & DNS probe cursors so the newly started session starts clean.
 			st.logSessionID = ""
 			st.logOffset = 0
 			st.sidecarLogSession = ""
 			st.sidecarLogOffset = 0
+			st.lastDNSProbeAt = time.Time{}
 			m.mu.Unlock()
 			m.logf("reconnect_ok tunnel=%s role=%s successes=%d", selector, member.Spec.Role, successes)
 			continue

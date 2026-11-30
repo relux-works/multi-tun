@@ -486,9 +486,29 @@ When a third-party Network Extension enables system-wide DNS Protection / port-5
 - **Corporate Overlay PAC:** When macOS sets `ProxyAutoConfigEnable=1` for an overlay-scoped PAC URL, a Network Extension configured to follow system proxy settings may repeatedly fail to fetch the PAC file outside the corporate network. Configure the filter's upstream proxy to **No proxy** and let TunWave handle routing.
 - **Client-Side Mutations vs Routing Faults:** If a web application returns `HTTP 200` and traces cleanly through `tun-wave trace <host>` (matching `dns-direct` + `direct` egress) yet specific interactive widgets fail to load in Safari while succeeding in native mobile apps or when filtering is paused, check for HTML/JS `$replace` rules, `remove-cookie` scriptlets, or Stealth Mode header/cookie/URL-parameter stripping before modifying VPN routes. Also ensure any companion regional asset/CDN domains used by direct-routed portals are included in `routing.bypass_suffixes` or DSL rules so subresources remain geo-consistent.
 
-### 7.5 Automated Read-Only Checks (`tun-wave doctor`)
+### 7.5 Post-Toggle `mDNSResponder` / `NEFlowDivert` Socket Wedge & Non-Disruptive DNS Self-Heal
 
-`tun-wave doctor` (both human-readable text and `--json` under `"coexistence"`) performs a strictly read-only macOS coexistence audit inspecting `systemextensionsctl list`, `scutil --proxy`, process command names, strictly allowlisted non-secret preference keys (`FilteringEnabled`, `NetworkServiceType`, `StealthEnabled`, `StealthStripUrl`, `DnsProxyEnabled`, `DnsFilteringEnabled`, `DnsProxyActiveProtocols`, `FilteringProcessesV2` / `FilteringProcesses` / `FilteringProcessesV2Old` — never license keys, auth tokens, certificates, or browsing history), enabled DNS filter names (`sqlite3 -readonly`), and bounded live DNS sinkhole probes (`/etc/resolver/*` overlay domains, configured multi-label `routing.bypass_suffixes` domains, and generic canary `ad.doubleclick.net` to avoid false positives when cached filter DB entries remain after DNS Protection is turned off):
+Toggling DNS Protection or full protection inside a macOS `NETransparentProxyProvider` (`NEAppProxyProvider` / `NEFlowDivert`) restarts the Network Extension asynchronously (often logging `NEAgentErrorDomain Code=1` while clearing system filtering settings). Even when TunWave's `sing-box` process, `utunN`, sidecar transport, and `State:/Network/Global/DNS` handoff remain completely intact, an `mDNSResponder` unicast UDP querier whose query was in-flight across that extension stop can become permanently wedged in the kernel flow-divert state:
+
+- Retries on that specific querier fill the stranded UDP socket and fail inside `mDNSResponder` with `EAGAIN` (`[35: Resource temporarily unavailable]`) before packets ever reach `utunN`.
+- Because `mDNSResponder` coalesces concurrent lookups for the same `(qname, qtype)` via `DupQ`, any continuously-retried high-frequency endpoint (for example an AI/API control host `api.example.com`) attaches every new client lookup to the already-wedged querier, never reaches refcount 0, and returns `no such host` indefinitely — even while brand-new queries for other domains succeed normally over the same resolver.
+
+TunWave addresses both `State:/Network/Global/DNS` drift and wedged `mDNSResponder` queriers through a **two-stage watchdog self-healing pipeline** (requiring no `vpn-core` reinstall and causing zero tunnel downtime on DNS recovery):
+
+1. **Detection (`checkEgressSystemDNSHealth`):** For active macOS TUN egress sessions with DNS handoff enabled, the watchdog periodically verifies (a) that `networksetup -getdnsservers <service>` still matches the session's `DNSHandoffServers` and (b) that one concrete primary hostname per configured `fail_closed` service resolves through system DNS within a bounded timeout.
+2. **Stage 1 — Non-Disruptive DNS Self-Heal (`session.HealSystemDNSHandoff`):** When `auto_reconnect=true` and cooldown permits (default 45s):
+   - **On DNS handoff drift:** Re-applies the configured `DNSHandoffServers` directly through `vpn-core`'s existing `net.dns` primitive and flushes DNS cache.
+   - **On wedged `mDNSResponder` socket (no drift):** Briefly cycles the network service (or `scutil` state key) through a safe, non-excluded public IPv4 bounce resolver (skipping `DNSHandoffServers`, `network.tun.route_exclude_address`, and `dns.direct_resolver.route_exclude_cidr` so traffic still enters `utunN` and hits `sing-box` `protocol=dns -> hijack-dns` with zero LAN DHCP DNS leak), pauses briefly (~200ms), unconditionally restores `DNSHandoffServers`, and flushes macOS DNS cache. The `SCDynamicStore` change forces `configd -> mDNSResponder` to tear down the stale DNS service and conclude every wedged querier socket without restarting `sing-box`, bouncing `utunN`, or dropping TCP/SSH/overlay sessions.
+3. **Stage 2 — Re-Probe, Anti-Flap Guard & Escalation:** Immediately re-probes after self-heal:
+   - If resolution recovers, the tunnel stays up with zero drops (`dns_self_heal_ok`, tracked in `watchdog-state.json`).
+   - If only one remote host still fails while other critical hosts resolve cleanly after a fresh DNS cycle, the watchdog logs `dns_self_heal_partial_unresolved` and keeps the healthy tunnel up rather than flapping working sessions for an external host outage.
+   - If **all** probed critical hosts still fail (or DNS drift remains unhealed), the failure counts toward `failure_threshold` and escalates to sibling-safe `ReconnectMember` with bounded exponential backoff.
+
+When the watchdog is not running, an operator can clear a wedged `mDNSResponder` querier manually via `dscacheutil -flushcache && sudo killall -HUP mDNSResponder` (or re-apply egress DNS handoff via `tun-wave up <egress>`).
+
+### 7.6 Automated Read-Only Checks (`tun-wave doctor`)
+
+`tun-wave doctor` (both human-readable text and `--json` under `"coexistence"`) performs a strictly read-only macOS coexistence audit inspecting `systemextensionsctl list`, `scutil --proxy`, process command names, strictly allowlisted non-secret preference keys (`FilteringEnabled`, `NetworkServiceType`, `StealthEnabled`, `StealthStripUrl`, `DnsProxyEnabled`, `DnsFilteringEnabled`, `DnsProxyActiveProtocols`, `FilteringProcessesV2` / `FilteringProcesses` / `FilteringProcessesV2Old` — never license keys, auth tokens, certificates, or browsing history), enabled DNS filter names (`sqlite3 -readonly`), active TUN DNS handoff drift (`networksetup -getdnsservers`), and bounded live DNS probes (`/etc/resolver/*` overlay domains, configured multi-label `routing.bypass_suffixes` domains, generic canary `ad.doubleclick.net`, and configured `fail_closed` critical hostnames):
 
 | Finding Code | Severity | Condition Detected |
 | --- | --- | --- |
@@ -497,6 +517,8 @@ When a third-party Network Extension enables system-wide DNS Protection / port-5
 | `adguard_dns_proxy_conflict` | `warn` | AdGuard DNS Protection is actively intercepting/sinkholing port-53 queries ahead of TunWave split-horizon DNS. |
 | `adguard_safari_double_filtering` | `warn` | Both AdGuard for Mac network filtering and AdGuard for Safari extension are active simultaneously. |
 | `adguard_pac_conflict` | `warn` | macOS `ProxyAutoConfigEnable=1` is active alongside the AdGuard Network Extension (PAC URL credentials/query/fragment redacted). |
+| `dns_handoff_drift` | `fail` | Active TUN DNS handoff on the primary macOS network service drifted away from the session's configured `DNSHandoffServers` (marks `doctor` unhealthy). |
+| `dns_resolver_wedged` | `fail` | System DNS failed for one or more critical `fail_closed` hosts while an active TUN session is up (marks `doctor` unhealthy; partial failure alongside resolving hosts signals a wedged `mDNSResponder` UDP querier). |
 
 ---
 

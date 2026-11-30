@@ -15,6 +15,7 @@ import (
 
 	"multi-tun/desktop/internal/diag"
 	"multi-tun/desktop/internal/vless/config"
+	"multi-tun/desktop/internal/vless/session"
 )
 
 const (
@@ -25,11 +26,12 @@ const (
 )
 
 type coexistenceHostIO struct {
-	goos       string
-	homeDir    func() (string, error)
-	statFile   func(string) (os.FileInfo, error)
-	runCommand func(ctx context.Context, name string, args ...string) ([]byte, error)
-	resolveIP  func(ctx context.Context, host string) ([]netip.Addr, error)
+	goos             string
+	homeDir          func() (string, error)
+	statFile         func(string) (os.FileInfo, error)
+	runCommand       func(ctx context.Context, name string, args ...string) ([]byte, error)
+	resolveIP        func(ctx context.Context, host string) ([]netip.Addr, error)
+	activeDNSHandoff func(cfg config.ProjectConfig) (service string, expected []string, active bool)
 }
 
 func defaultCoexistenceHostIO(resolveIP func(context.Context, string) ([]netip.Addr, error)) coexistenceHostIO {
@@ -42,7 +44,8 @@ func defaultCoexistenceHostIO(resolveIP func(context.Context, string) ([]netip.A
 			defer cancel()
 			return exec.CommandContext(cctx, name, args...).Output()
 		},
-		resolveIP: resolveIP,
+		resolveIP:        resolveIP,
+		activeDNSHandoff: loadActiveEgressDNSHandoff,
 	}
 }
 
@@ -153,7 +156,111 @@ func collectCoexistenceWithIO(
 		probeCoexistenceDNS(ctx, &snap, resolverFiles, bypassDomains, hio.resolveIP)
 	}
 
+	if cfgPresent && hio.activeDNSHandoff != nil {
+		if svc, expected, active := hio.activeDNSHandoff(cfg); active && len(expected) > 0 {
+			snap.DNSHandoffActive = true
+			snap.DNSHandoffService = svc
+			snap.DNSHandoffExpected = append([]string(nil), expected...)
+			if svc != "" {
+				if out, err := runCmd("/usr/sbin/networksetup", "-getdnsservers", svc); err == nil {
+					actual, isAuto := parseNetworksetupDNSOutput(string(out))
+					snap.DNSHandoffActual = actual
+					snap.DNSHandoffActualAuto = isAuto
+				}
+			}
+			if hio.resolveIP != nil {
+				probeCriticalHostsDNS(ctx, &snap, criticalDNSProbeHosts(cfg, watchdogDNSProbeMaxHosts, false), hio.resolveIP)
+			}
+		}
+	}
+
 	return diag.EvaluateCoexistence(snap)
+}
+
+func loadActiveEgressDNSHandoff(cfg config.ProjectConfig) (string, []string, bool) {
+	checkDir := func(cacheDir string) (string, []string, bool) {
+		cur, err := session.LoadCurrent(cacheDir)
+		if err != nil || cur.Mode != config.RenderModeTun || len(cur.DNSHandoffServers) == 0 || cur.PID <= 0 {
+			return "", nil, false
+		}
+		alive, perr := session.ProcessAlive(cur.PID)
+		if perr != nil || !alive {
+			return "", nil, false
+		}
+		return strings.TrimSpace(cur.DNSHandoffService), append([]string(nil), cur.DNSHandoffServers...), true
+	}
+	if len(cfg.Servers) == 0 {
+		return checkDir(cfg.CacheDir)
+	}
+	names := make([]string, 0, len(cfg.Servers))
+	for name := range cfg.Servers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		eff, _, err := cfg.Effective(config.SelectionOptions{Server: name, AllowMissingProfile: true})
+		if err != nil || eff.EngineType() == config.EngineOpenConnect {
+			continue
+		}
+		if svc, expected, ok := checkDir(eff.CacheDir); ok {
+			return svc, expected, true
+		}
+	}
+	return "", nil, false
+}
+
+func parseNetworksetupDNSOutput(output string) ([]string, bool) {
+	var lines []string
+	for _, raw := range strings.Split(output, "\n") {
+		if line := strings.TrimSpace(raw); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) == 0 || strings.Contains(lines[0], "There aren't any DNS Servers set on") {
+		return nil, true
+	}
+	return lines, false
+}
+
+func probeCriticalHostsDNS(
+	ctx context.Context,
+	snap *diag.CoexistenceSnapshot,
+	hosts []string,
+	resolveIP func(context.Context, string) ([]netip.Addr, error),
+) {
+	if len(hosts) == 0 || resolveIP == nil {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, coexistenceProbeTimeout)
+	defer cancel()
+
+	snap.CriticalHostProbes = make(map[string][]netip.Addr, len(hosts))
+	var (
+		mu sync.Mutex
+		wg sync.WaitGroup
+	)
+	for _, host := range hosts {
+		h := host
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var (
+				addrs []netip.Addr
+				err   error
+			)
+			if pctx.Err() == nil {
+				addrs, err = resolveIP(pctx, h)
+			}
+			mu.Lock()
+			if err == nil && len(addrs) > 0 {
+				snap.CriticalHostProbes[h] = addrs
+			} else {
+				snap.CriticalHostProbes[h] = nil
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
 }
 
 func isRegularFile(statFn func(string) (os.FileInfo, error), path string) bool {

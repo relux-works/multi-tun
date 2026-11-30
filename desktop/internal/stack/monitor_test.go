@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -683,4 +684,176 @@ func (u *untrackedStubCoordinator) TrackedMembers(context.Context) ([]MemberStat
 
 func (u *untrackedStubCoordinator) ReconnectMember(context.Context, string, ReconnectOptions) (StackReport, error) {
 	return StackReport{Verdict: VerdictClose, State: StateIdle}, nil
+}
+
+func TestMonitorDNSSelfHealAndEscalation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("heals_wedged_per_qname_dns_without_tunnel_reconnect", func(t *testing.T) {
+		coord, _, _, _ := setupDualTunnelCoordinator(t)
+		now := time.Date(2026, 11, 30, 17, 10, 0, 0, time.UTC)
+		var logBuf bytes.Buffer
+		healed := false
+		healCalls := 0
+
+		mon := NewMonitor(MonitorOptions{
+			Coordinator:            coord,
+			Log:                    &logBuf,
+			Now:                    func() time.Time { return now },
+			SelfHealCooldown:       45 * time.Second,
+			IsAutoReconnectEnabled: func(selector string) bool { return selector == "egress-us/primary" },
+			HealthCheck: func(ctx context.Context, member MemberState, cursor *LogCursor) HealthResult {
+				if member.Spec.Server != "egress-us" {
+					return HealthResult{Healthy: true}
+				}
+				if !healed {
+					return HealthResult{
+						Healthy:        false,
+						SelfHealable:   true,
+						PartialFailure: true,
+						Reason:         "system_dns_probe_failed:api.example.test",
+					}
+				}
+				return HealthResult{Healthy: true}
+			},
+			SelfHeal: func(ctx context.Context, member MemberState, reason string) (SelfHealResult, error) {
+				healCalls++
+				healed = true
+				return SelfHealResult{Applied: true, Method: "networksetup_cycle"}, nil
+			},
+		})
+
+		if _, err := mon.CheckOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		got := mon.members["egress-us"]
+		if !got.Healthy || got.DNSHealAttempts != 1 || got.DNSHealSuccesses != 1 || got.ReconnectAttempts != 0 {
+			t.Fatalf("expected non-disruptive DNS self-heal with zero tunnel reconnects, got %+v", got)
+		}
+		if healCalls != 1 || !strings.Contains(logBuf.String(), "dns_self_heal_ok") {
+			t.Fatalf("expected dns_self_heal_ok log; calls=%d log=%s", healCalls, logBuf.String())
+		}
+	})
+
+	t.Run("partial_failure_after_heal_keeps_healthy_tunnel_up", func(t *testing.T) {
+		coord, _, _, _ := setupDualTunnelCoordinator(t)
+		now := time.Date(2026, 11, 30, 17, 10, 0, 0, time.UTC)
+		var logBuf bytes.Buffer
+		healCalls := 0
+
+		mon := NewMonitor(MonitorOptions{
+			Coordinator:            coord,
+			Log:                    &logBuf,
+			Now:                    func() time.Time { return now },
+			SelfHealCooldown:       45 * time.Second,
+			IsAutoReconnectEnabled: func(selector string) bool { return selector == "egress-us/primary" },
+			HealthCheck: func(ctx context.Context, member MemberState, cursor *LogCursor) HealthResult {
+				if member.Spec.Server != "egress-us" {
+					return HealthResult{Healthy: true}
+				}
+				// One remote host stays unresolved even after DNS cycle while other hosts resolve.
+				return HealthResult{
+					Healthy:        false,
+					SelfHealable:   true,
+					PartialFailure: true,
+					Reason:         "system_dns_probe_failed:flaky.example.test",
+				}
+			},
+			SelfHeal: func(ctx context.Context, member MemberState, reason string) (SelfHealResult, error) {
+				healCalls++
+				return SelfHealResult{Applied: true, Method: "networksetup_cycle"}, nil
+			},
+		})
+
+		// Tick 1: heals once, sees PartialFailure, keeps tunnel up.
+		if _, err := mon.CheckOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		// Tick 2 (+5s, inside 45s cooldown): does NOT re-heal and does NOT flap/kill tunnel.
+		now = now.Add(5 * time.Second)
+		if _, err := mon.CheckOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		got := mon.members["egress-us"]
+		if !got.Healthy || healCalls != 1 || got.DNSHealAttempts != 1 || got.ReconnectAttempts != 0 {
+			t.Fatalf("expected single heal + zero tunnel reconnects for partial remote outage, got %+v calls=%d", got, healCalls)
+		}
+		if !strings.Contains(logBuf.String(), "dns_self_heal_partial_unresolved") {
+			t.Fatalf("expected dns_self_heal_partial_unresolved in log:\n%s", logBuf.String())
+		}
+	})
+
+	t.Run("total_dns_blackout_escalates_to_reconnect_after_threshold", func(t *testing.T) {
+		coord, _, _, _ := setupDualTunnelCoordinator(t)
+		now := time.Date(2026, 11, 30, 17, 10, 0, 0, time.UTC)
+		var logBuf bytes.Buffer
+		healCalls := 0
+		reconnected := false
+
+		mon := NewMonitor(MonitorOptions{
+			Coordinator:            coord,
+			Log:                    &logBuf,
+			Now:                    func() time.Time { return now },
+			SelfHealCooldown:       45 * time.Second,
+			IsAutoReconnectEnabled: func(selector string) bool { return selector == "egress-us/primary" },
+			HealthCheck: func(ctx context.Context, member MemberState, cursor *LogCursor) HealthResult {
+				if member.Spec.Server != "egress-us" || reconnected {
+					return HealthResult{Healthy: true}
+				}
+				return HealthResult{
+					Healthy:        false,
+					SelfHealable:   true,
+					PartialFailure: false,
+					Reason:         "system_dns_probe_failed:api.example.test",
+				}
+			},
+			SelfHeal: func(ctx context.Context, member MemberState, reason string) (SelfHealResult, error) {
+				healCalls++
+				return SelfHealResult{Applied: true, Method: "networksetup_cycle"}, nil
+			},
+		})
+
+		// Tick 1: Stage-1 DNS heal runs, re-probe still totally fails -> ConsecutiveFailures=1 (< threshold 2).
+		if _, err := mon.CheckOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := mon.members["egress-us"]; got.ConsecutiveFailures != 1 || got.ReconnectAttempts != 0 || healCalls != 1 {
+			t.Fatalf("tick 1 unexpected state: %+v healCalls=%d", got, healCalls)
+		}
+
+		// Tick 2 (+5s, inside cooldown): ConsecutiveFailures=2 == threshold -> Stage-2 ReconnectMember!
+		now = now.Add(5 * time.Second)
+		if _, err := mon.CheckOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		reconnected = true
+		if got := mon.members["egress-us"]; !got.Healthy || got.ReconnectAttempts != 1 || got.ReconnectSuccesses != 1 || healCalls != 1 {
+			t.Fatalf("tick 2 expected Stage-2 reconnect escalation, got %+v healCalls=%d", got, healCalls)
+		}
+	})
+
+	t.Run("auto_reconnect_disabled_skips_self_heal", func(t *testing.T) {
+		coord, _, _, _ := setupDualTunnelCoordinator(t)
+		healCalls := 0
+		mon := NewMonitor(MonitorOptions{
+			Coordinator:            coord,
+			IsAutoReconnectEnabled: func(string) bool { return false },
+			HealthCheck: func(ctx context.Context, member MemberState, cursor *LogCursor) HealthResult {
+				if member.Spec.Server == "egress-us" {
+					return HealthResult{Healthy: false, SelfHealable: true, Reason: "dns_handoff_drift:Wi-Fi"}
+				}
+				return HealthResult{Healthy: true}
+			},
+			SelfHeal: func(ctx context.Context, member MemberState, reason string) (SelfHealResult, error) {
+				healCalls++
+				return SelfHealResult{Applied: true, Method: "networksetup_reapply"}, nil
+			},
+		})
+		if _, err := mon.CheckOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if healCalls != 0 {
+			t.Fatalf("SelfHeal must not run when auto_reconnect=false, called %d times", healCalls)
+		}
+	})
 }

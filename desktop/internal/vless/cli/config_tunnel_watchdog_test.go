@@ -4,12 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"multi-tun/desktop/internal/diag"
 	"multi-tun/desktop/internal/processidentity"
 	"multi-tun/desktop/internal/stack"
 	"multi-tun/desktop/internal/vless/config"
@@ -326,5 +332,187 @@ func TestWatchdogCLISubcommandsAndSidecarHealthChecks(t *testing.T) {
 		},
 	}) {
 		t.Fatal("anyMemberAutoReconnect returned false for inactive/reconnecting member with profile auto_reconnect=true")
+	}
+}
+
+func TestWatchdogSystemDNSProbeSelfHealAndDoctorCoexistence(t *testing.T) {
+	cfgPath := setupConfiguratorFixture(t)
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := true
+	cfg.FailClosed = &config.FailClosedConfig{
+		Enabled: &tr,
+		Services: []config.FailClosedServiceRef{
+			{Name: "antigravity"},
+			{Name: "claude"},
+		},
+	}
+	cfg.Network.TUN.RouteExcludeAddress = []string{"192.0.2.0/24"}
+	srv := cfg.Servers["amnezia"]
+	srv.Engine = &config.EngineConfig{Type: config.EngineAWG}
+	cfg.Servers["amnezia"] = srv
+
+	effective, _, err := cfg.Effective(config.SelectionOptions{Server: "amnezia", Profile: "us"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	curSess := session.CurrentSession{
+		ID:                "sess-dns-1",
+		Mode:              config.RenderModeTun,
+		Engine:            config.EngineAWG,
+		DNSHandoffMode:    "networksetup",
+		DNSHandoffService: "Wi-Fi",
+		DNSHandoffServers: []string{"8.8.4.4"},
+	}
+	if err := session.SaveCurrent(effective.CacheDir, curSess); err != nil {
+		t.Fatal(err)
+	}
+
+	prevIface := watchdogInterfaceHealthFunc
+	prevDial := watchdogDialContextFunc
+	prevGOOS := watchdogGOOS
+	prevNow := watchdogNowFunc
+	prevInterval := watchdogDNSProbeInterval
+	prevCurDNS := watchdogCurrentDNSServersFunc
+	prevResolve := watchdogResolveIPFunc
+	prevHeal := watchdogHealSystemDNSFunc
+	t.Cleanup(func() {
+		watchdogInterfaceHealthFunc = prevIface
+		watchdogDialContextFunc = prevDial
+		watchdogGOOS = prevGOOS
+		watchdogNowFunc = prevNow
+		watchdogDNSProbeInterval = prevInterval
+		watchdogCurrentDNSServersFunc = prevCurDNS
+		watchdogResolveIPFunc = prevResolve
+		watchdogHealSystemDNSFunc = prevHeal
+	})
+
+	watchdogGOOS = "darwin"
+	watchdogDNSProbeInterval = 15 * time.Second
+	now := time.Date(2026, 11, 30, 17, 10, 0, 0, time.UTC)
+	watchdogNowFunc = func() time.Time { return now }
+	watchdogInterfaceHealthFunc = func(name string) (bool, bool, error) { return true, true, nil }
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	watchdogDialContextFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		return net.Dial(network, ln.Addr().String())
+	}
+
+	member := stack.MemberState{
+		Spec:      stack.MemberSpec{Selector: "amnezia/us", Server: "amnezia", Profile: "us", Kind: stack.ProviderAmneziaAWG, Role: "egress"},
+		Active:    true,
+		Status:    "active",
+		SessionID: "sess-dns-1",
+		Interface: "utun233",
+	}
+
+	// 1. DNS handoff drift detected immediately as SelfHealable, non-partial failure.
+	watchdogCurrentDNSServersFunc = func(service string) ([]string, bool, error) {
+		return nil, true, nil // automatic/LAN DHCP
+	}
+	watchdogResolveIPFunc = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("198.51.100.1")}, nil
+	}
+	cursor := &stack.LogCursor{}
+	res := checkTunnelMemberHealth(context.Background(), cfg, member, cursor)
+	if res.Healthy || !res.SelfHealable || res.PartialFailure || res.Reason != "dns_handoff_drift:Wi-Fi" {
+		t.Fatalf("expected dns_handoff_drift:Wi-Fi, got %+v", res)
+	}
+	if !cursor.LastDNSProbeAt.IsZero() {
+		t.Fatalf("failed DNS probe must leave LastDNSProbeAt zero so consecutive ticks re-probe immediately")
+	}
+
+	// 2. Per-qname wedged mDNSResponder socket (daily-cloudcode-pa fails, api.anthropic.com resolves).
+	watchdogCurrentDNSServersFunc = func(service string) ([]string, bool, error) {
+		return []string{"8.8.4.4"}, false, nil
+	}
+	watchdogResolveIPFunc = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		if host == "daily-cloudcode-pa.googleapis.com" {
+			return nil, errors.New("lookup daily-cloudcode-pa.googleapis.com: no such host")
+		}
+		return []netip.Addr{netip.MustParseAddr("198.51.100.2")}, nil
+	}
+	res = checkTunnelMemberHealth(context.Background(), cfg, member, cursor)
+	if res.Healthy || !res.SelfHealable || !res.PartialFailure || res.Reason != "system_dns_probe_failed:daily-cloudcode-pa.googleapis.com" {
+		t.Fatalf("expected partial system_dns_probe_failed for daily-cloudcode-pa, got %+v", res)
+	}
+
+	// 3. Total DNS blackout marks PartialFailure=false so Monitor escalates if self-heal doesn't fix it.
+	watchdogResolveIPFunc = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return nil, context.DeadlineExceeded
+	}
+	res = checkTunnelMemberHealth(context.Background(), cfg, member, cursor)
+	if res.Healthy || !res.SelfHealable || res.PartialFailure || !strings.HasPrefix(res.Reason, "system_dns_probe_failed:") {
+		t.Fatalf("expected non-partial system_dns_probe_failed on total blackout, got %+v", res)
+	}
+
+	// 4. Healthy DNS updates LastDNSProbeAt and throttles until watchdogDNSProbeInterval elapses.
+	var resolveCalls atomic.Int64
+	watchdogResolveIPFunc = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		resolveCalls.Add(1)
+		return []netip.Addr{netip.MustParseAddr("198.51.100.3")}, nil
+	}
+	res = checkTunnelMemberHealth(context.Background(), cfg, member, cursor)
+	if !res.Healthy || cursor.LastDNSProbeAt.IsZero() || resolveCalls.Load() == 0 {
+		t.Fatalf("expected healthy DNS check with timestamp recorded, res=%+v calls=%d", res, resolveCalls.Load())
+	}
+	prevCalls := resolveCalls.Load()
+	now = now.Add(5 * time.Second)
+	res = checkTunnelMemberHealth(context.Background(), cfg, member, cursor)
+	if !res.Healthy || resolveCalls.Load() != prevCalls {
+		t.Fatalf("expected DNS probe to throttle within interval, calls before=%d after=%d", prevCalls, resolveCalls.Load())
+	}
+	// ForceDNSProbe bypasses throttle (used right after SelfHeal).
+	cursor.ForceDNSProbe = true
+	res = checkTunnelMemberHealth(context.Background(), cfg, member, cursor)
+	cursor.ForceDNSProbe = false
+	if !res.Healthy || resolveCalls.Load() <= prevCalls {
+		t.Fatalf("expected ForceDNSProbe to bypass throttle, calls before=%d after=%d", prevCalls, resolveCalls.Load())
+	}
+
+	// 5. healTunnelMemberDNS forwards both TunRouteExcludeAddresses and direct resolver exclude CIDR.
+	var gotExcludes []string
+	watchdogHealSystemDNSFunc = func(ctx context.Context, cur session.CurrentSession, routeExcludes []string) (session.SystemDNSHealResult, error) {
+		gotExcludes = append([]string(nil), routeExcludes...)
+		return session.SystemDNSHealResult{Applied: true, Method: "networksetup_cycle"}, nil
+	}
+	healRes, err := healTunnelMemberDNS(context.Background(), cfg, member)
+	if err != nil || !healRes.Applied || healRes.Method != "networksetup_cycle" {
+		t.Fatalf("healTunnelMemberDNS() = %+v, err=%v", healRes, err)
+	}
+	if !slices.Contains(gotExcludes, "192.0.2.0/24") || !slices.Contains(gotExcludes, effective.DirectResolver().RouteExcludeCIDR) {
+		t.Fatalf("expected both TUN and direct-DNS exclude CIDRs forwarded to HealSystemDNSHandoff, got %v", gotExcludes)
+	}
+
+	// 6. Doctor CoexistenceHealth collector detects wedged critical host via activeDNSHandoff seam.
+	h := collectCoexistenceWithIO(context.Background(), cfg, true, nil, coexistenceHostIO{
+		goos: "darwin",
+		runCommand: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if name == "/usr/sbin/networksetup" {
+				return []byte("8.8.4.4\n"), nil
+			}
+			return nil, nil
+		},
+		resolveIP: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			if host == "daily-cloudcode-pa.googleapis.com" {
+				return nil, errors.New("no such host")
+			}
+			return []netip.Addr{netip.MustParseAddr("198.51.100.4")}, nil
+		},
+		activeDNSHandoff: func(config.ProjectConfig) (string, []string, bool) {
+			return "Wi-Fi", []string{"8.8.4.4"}, true
+		},
+	})
+	if h.DNSHandoffDrifted || len(h.UnresolvedCriticalHosts) != 1 || h.UnresolvedCriticalHosts[0] != "daily-cloudcode-pa.googleapis.com" {
+		t.Fatalf("expected doctor coexistence to detect wedged daily-cloudcode-pa, got %+v", h)
+	}
+	if len(h.Findings) != 1 || h.Findings[0].Code != diag.FindingDNSResolverWedged {
+		t.Fatalf("expected dns_resolver_wedged finding, got %+v", h.Findings)
 	}
 }
