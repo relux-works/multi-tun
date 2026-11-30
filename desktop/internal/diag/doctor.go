@@ -92,17 +92,18 @@ type DoctorCheck struct {
 	Detail string `json:"detail"`
 }
 type DoctorReport struct {
-	Timestamp  string             `json:"timestamp"`
-	Verdict    string             `json:"verdict"`
-	Healthy    bool               `json:"healthy"`
-	Stack      []string           `json:"stack,omitempty"`
-	VPNCore    VPNCoreHealth      `json:"vpn_core"`
-	Interfaces []TUNInterfaceInfo `json:"interfaces"`
-	Guard      GuardHealth        `json:"guard"`
-	Sessions   []SessionHealth    `json:"sessions"`
-	DNS        DNSSummary         `json:"dns"`
-	Auth       []AuthHealth       `json:"auth"`
-	Checks     []DoctorCheck      `json:"checks"`
+	Timestamp   string             `json:"timestamp"`
+	Verdict     string             `json:"verdict"`
+	Healthy     bool               `json:"healthy"`
+	Stack       []string           `json:"stack,omitempty"`
+	VPNCore     VPNCoreHealth      `json:"vpn_core"`
+	Interfaces  []TUNInterfaceInfo `json:"interfaces"`
+	Guard       GuardHealth        `json:"guard"`
+	Sessions    []SessionHealth    `json:"sessions"`
+	DNS         DNSSummary         `json:"dns"`
+	Auth        []AuthHealth       `json:"auth"`
+	Coexistence *CoexistenceHealth `json:"coexistence,omitempty"`
+	Checks      []DoctorCheck      `json:"checks"`
 }
 
 // DSLTraceMatch summarizes the in-process DSL rule evaluation for tun-wave trace.
@@ -138,6 +139,7 @@ type Deps struct {
 	Sessions      func(context.Context) ([]SessionHealth, error)
 	ScutilDNS     func(context.Context) (string, error)
 	ResolverFiles func(context.Context) ([]string, error)
+	Coexistence   func(context.Context) CoexistenceHealth
 	RouteGet      func(context.Context, string) (string, error)
 	ResolveIP     func(context.Context, string) ([]netip.Addr, error)
 	ReadFile      func(string) ([]byte, error)
@@ -315,6 +317,34 @@ func collect(ctx context.Context, d Deps) (DoctorReport, Configuration, ScutilDN
 		}
 		check("auth "+a.Server, status, a.Detail)
 	}
+	if d.Coexistence != nil {
+		coex := d.Coexistence(ctx)
+		if coex.Available {
+			r.Coexistence = &coex
+			if coex.Error != "" {
+				check("coexistence", "warn", coex.Error)
+			}
+			if coex.AdGuard != nil && coex.AdGuard.Error != "" {
+				check("coexistence adguard-prefs", "warn", coex.AdGuard.Error)
+			}
+			if len(coex.Findings) == 0 && coex.Error == "" && (coex.AdGuard == nil || coex.AdGuard.Error == "") {
+				active := 0
+				for _, ext := range coex.NetworkExtensions {
+					if ext.Active && ext.Enabled {
+						active++
+					}
+				}
+				check("coexistence", "ok", fmt.Sprintf("network_extensions=%d conflicts=0", active))
+			}
+			for _, f := range coex.Findings {
+				sev := f.Severity
+				if sev != "fail" && sev != "warn" && sev != "ok" {
+					sev = "warn"
+				}
+				check("coexistence "+f.Code, sev, f.Detail)
+			}
+		}
+	}
 	return r, c, snap
 }
 func Doctor(ctx context.Context, d Deps) DoctorReport { r, _, _ := collect(ctx, d); return r }
@@ -340,6 +370,9 @@ func FormatDoctorText(r DoctorReport) string {
 	fmt.Fprintf(&b, "DNS: primary=%s supplemental=%d scoped=%d resolver files=%s\n", clean(strings.Join(r.DNS.PrimaryNameservers, ", "), 256), len(r.DNS.SupplementalResolvers), len(r.DNS.ScopedResolvers), clean(strings.Join(r.DNS.EtcResolverFiles, ", "), 512))
 	for _, a := range r.Auth {
 		fmt.Fprintf(&b, "Auth %s: mode=%s storage=%s status=%s %s\n", clean(a.Server, 80), clean(a.Mode, 40), clean(a.Storage, 40), clean(a.Status, 20), clean(a.Detail, 256))
+	}
+	if s := FormatCoexistenceText(r.Coexistence); s != "" {
+		b.WriteString(s)
 	}
 	for _, c := range r.Checks {
 		fmt.Fprintf(&b, "%-5s %-22s %s\n", clean(c.Status, 8), clean(c.Name, 80), clean(c.Detail, 512))

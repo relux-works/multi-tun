@@ -346,3 +346,143 @@ func TestUnifiedStackDiagnosticsIntegration(t *testing.T) {
 		t.Fatalf("unified sessions missing: %+v", sessions)
 	}
 }
+
+func TestDoctorCLICoexistenceJSONAndExitCode(t *testing.T) {
+	old := diagnosticsDepsCLI
+	defer func() { diagnosticsDepsCLI = old }()
+
+	for _, tc := range []struct {
+		name     string
+		severity string
+		wantCode int
+	}{
+		{"warn-keeps-exit-0", "warn", 0},
+		{"fail-returns-exit-1", "fail", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diagnosticsDepsCLI = func(string, time.Duration) diag.Deps {
+				return diag.Deps{
+					Configuration: func(context.Context) diag.Configuration {
+						return diag.Configuration{Present: true, HelperRequired: true}
+					},
+					VPNCore: func(context.Context) diag.VPNCoreHealth {
+						return diag.VPNCoreHealth{Reachable: true}
+					},
+					Coexistence: func(context.Context) diag.CoexistenceHealth {
+						return diag.CoexistenceHealth{
+							Available: true,
+							AdGuard: &diag.AdGuardCoexistence{
+								Installed:              true,
+								NetworkExtensionActive: true,
+							},
+							Findings: []diag.CoexistenceFinding{
+								{
+									Code:     diag.FindingAdGuardTunnelBinaryFiltered,
+									Severity: tc.severity,
+									Detail:   "fixture finding",
+								},
+							},
+						}
+					},
+				}
+			}
+			var out, errOut bytes.Buffer
+			code := New(&out, &errOut).Run([]string{"doctor", "--json"})
+			if code != tc.wantCode {
+				t.Fatalf("exit %d want %d: stdout=%s stderr=%s", code, tc.wantCode, out.String(), errOut.String())
+			}
+			var report diag.DoctorReport
+			if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+				t.Fatalf("invalid json: %v", err)
+			}
+			if report.Coexistence == nil || report.Coexistence.AdGuard == nil || !report.Coexistence.AdGuard.NetworkExtensionActive {
+				t.Fatalf("expected coexistence payload in doctor --json: %+v", report.Coexistence)
+			}
+		})
+	}
+}
+
+func TestCollectCoexistenceWithIO(t *testing.T) {
+	tmp := t.TempDir()
+	plistPath := filepath.Join(tmp, "Library", "Preferences", "com.adguard.mac.adguard.plist")
+	dnsDBPath := filepath.Join(tmp, "Library", "Group Containers", "TC3Q7MAJXF.com.adguard.mac", "Library", "Application Support", "com.adguard.mac.adguard", "dns-filters", "agflm_dns.db")
+	for _, p := range []string{plistPath, dnsDBPath} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("placeholder"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sampleXML := `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>FilteringEnabled</key><true/>
+  <key>NetworkServiceType</key><integer>0</integer>
+  <key>StealthEnabled</key><true/>
+  <key>DnsProxyActiveProtocols</key><dict><key>10001</key><integer>2</integer></dict>
+  <key>FilteringProcessesV2Old</key><array>
+    <dict><key>enabled</key><true/><key>filteringProcessNames</key><array><string>claude</string></array></dict>
+  </array>
+</dict></plist>`
+
+	hio := coexistenceHostIO{
+		goos:     "darwin",
+		homeDir:  func() (string, error) { return tmp, nil },
+		statFile: os.Lstat,
+		runCommand: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			switch name {
+			case "/usr/bin/systemextensionsctl":
+				return []byte("--- com.apple.system_extension.network_extension\n*\t*\tTC3Q7MAJXF\tcom.adguard.mac.adguard.network-extension (2.20.3/2633)\tAdGuard Network Extension\t[activated enabled]\n"), nil
+			case "/usr/sbin/scutil":
+				return []byte("ProxyAutoConfigEnable : 1\nProxyAutoConfigURLString : http://pac.example.test/proxy.pac?k=secret\n"), nil
+			case "/bin/ps":
+				return []byte("/Applications/AdGuard for Safari.app/Contents/MacOS/AdGuard for Safari\n"), nil
+			case "/usr/bin/plutil":
+				return []byte(sampleXML), nil
+			case "/usr/bin/sqlite3":
+				return []byte("AdGuard DNS filter\n"), nil
+			default:
+				return nil, errors.New("unexpected command: " + name)
+			}
+		},
+		resolveIP: func(_ context.Context, host string) ([]netip.Addr, error) {
+			if host == "tracker.example.test" || host == "bypass-cdn.example.test" || host == diag.GenericCanaryDNSBlockDomain {
+				return []netip.Addr{netip.MustParseAddr("0.0.0.0")}, nil
+			}
+			return []netip.Addr{netip.MustParseAddr("198.51.100.20")}, nil
+		},
+	}
+
+	cfg := config.Default()
+	cfg.Routing.BypassSuffixes = []string{".ru", ".bypass-cdn.example.test", "bypass-cdn.example.test"}
+
+	h := collectCoexistenceWithIO(
+		context.Background(),
+		cfg,
+		true,
+		[]string{"/etc/resolver/tracker.example.test", "/etc/resolver/app.example.test", "/etc/resolver/.hidden"},
+		hio,
+	)
+	if !h.Available || h.AdGuard == nil {
+		t.Fatalf("expected available AdGuard coexistence: %+v", h)
+	}
+	if !h.AdGuard.DNSProtectionActive || !h.AdGuard.SafariDoubleFiltering || !h.AdGuard.PACConflict {
+		t.Fatalf("expected DNS+Safari+PAC conflicts: %+v", h.AdGuard)
+	}
+	if h.AdGuard.PACURL != "http://pac.example.test/proxy.pac" {
+		t.Fatalf("expected query stripped from PAC URL: %q", h.AdGuard.PACURL)
+	}
+	if len(h.AdGuard.FilteredAgentApps) != 1 || h.AdGuard.FilteredAgentApps[0] != "claude" {
+		t.Fatalf("expected agent hit claude: %+v", h.AdGuard.FilteredAgentApps)
+	}
+	if len(h.AdGuard.SinkholedDomains) != 2 || h.AdGuard.SinkholedDomains[0] != "bypass-cdn.example.test" || h.AdGuard.SinkholedDomains[1] != "tracker.example.test" {
+		t.Fatalf("expected sinkholed bypass+overlay domains, got: %+v", h.AdGuard.SinkholedDomains)
+	}
+
+	// Non-darwin returns Available=false cleanly with zero commands run.
+	linuxHIO := coexistenceHostIO{goos: "linux"}
+	if nonDarwin := collectCoexistenceWithIO(context.Background(), config.Default(), false, nil, linuxHIO); nonDarwin.Available {
+		t.Fatalf("expected unavailable on non-darwin: %+v", nonDarwin)
+	}
+}
