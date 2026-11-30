@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	"multi-tun/desktop/internal/vless/config"
@@ -13,7 +14,7 @@ import (
 
 func (a *App) runConfigDNS(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintf(a.stderr, "usage: %s dns get | direct set ... | proxy set ... | strategy set <strategy>\n", a.configCmdPrefix())
+		fmt.Fprintf(a.stderr, "usage: %s dns get | direct set ... | proxy set ... | strategy set <strategy> | webkit-flush set <true|false>\n", a.configCmdPrefix())
 		return 2
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
@@ -63,6 +64,7 @@ func (a *App) runConfigDNS(args []string) int {
 		fmt.Fprintf(a.stdout, "dns.proxy_resolver:  type=%s address=%s port=%d tls_server_name=%s\n",
 			proxyType, proxy.Address, proxy.Port, proxy.TLSServerName)
 		fmt.Fprintf(a.stdout, "dns.strategy:        %s\n", strategy)
+		fmt.Fprintf(a.stdout, "dns.flush_webkit_networking: %t\n", cfg.FlushWebKitNetworking())
 		return 0
 
 	case "direct":
@@ -233,8 +235,49 @@ func (a *App) runConfigDNS(args []string) int {
 		op := mutateOpWire{Op: "dns.strategy.set", Strategy: &val}
 		return a.executeConfigMutation(*configPath, []mutateOpWire{op}, "dns_strategy_set", *noApply, *dryRun, *asJSON)
 
+	case "webkit-flush", "flush-webkit-networking":
+		if len(rest) == 0 || strings.ToLower(strings.TrimSpace(rest[0])) != "set" {
+			fmt.Fprintf(a.stderr, "usage: %s dns webkit-flush set <true|false> [--config path] [--no-apply] [--dry-run] [--json]\n", a.configCmdPrefix())
+			return 2
+		}
+		norm, err := normalizeConfigArgs(rest[1:], map[string]bool{"config": true})
+		if err != nil {
+			fmt.Fprintln(a.stderr, err)
+			return 2
+		}
+		fs := flag.NewFlagSet("config dns webkit-flush set", flag.ContinueOnError)
+		fs.SetOutput(a.stderr)
+		configPath := fs.String("config", "", "Path to config file")
+		noApply := fs.Bool("no-apply", false, "Save without hot-reconcile")
+		dryRun := fs.Bool("dry-run", false, "Validate and preview without saving")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := fs.Parse(norm); err != nil {
+			return 2
+		}
+		if fs.NArg() != 1 {
+			fmt.Fprintf(a.stderr, "usage: %s dns webkit-flush set <true|false> [--config path] [--no-apply] [--dry-run] [--json]\n", a.configCmdPrefix())
+			return 2
+		}
+		rawBool := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+		var enabled bool
+		switch rawBool {
+		case "true", "on", "1":
+			enabled = true
+		case "false", "off", "0":
+			enabled = false
+		default:
+			parsed, perr := strconv.ParseBool(rawBool)
+			if perr != nil {
+				resolvedForErr, _ := config.ResolveLoadPath(*configPath)
+				return a.emitRefusal(*asJSON, resolvedForErr, dsl.NewRefusal(dsl.RefusalInvalidDSL, fmt.Sprintf("invalid boolean %q for dns.flush_webkit_networking (use true or false)", fs.Arg(0))))
+			}
+			enabled = parsed
+		}
+		op := mutateOpWire{Op: "dns.webkit_flush.set", FlushWebKitNetworking: &enabled}
+		return a.executeConfigMutation(*configPath, []mutateOpWire{op}, "dns_webkit_flush_set", *noApply, *dryRun, *asJSON)
+
 	default:
-		fmt.Fprintf(a.stderr, "unknown dns subcommand %q; use get, direct, proxy, or strategy\n", sub)
+		fmt.Fprintf(a.stderr, "unknown dns subcommand %q; use get, direct, proxy, strategy, or webkit-flush\n", sub)
 		return 2
 	}
 }
@@ -423,11 +466,12 @@ func (a *App) runConfigTUN(args []string) int {
 
 func buildDNSView(configPath string, cfg config.ProjectConfig) map[string]any {
 	return map[string]any{
-		"config_path":     configPath,
-		"direct_resolver": cfg.DirectResolver(),
-		"proxy_resolver":  cfg.ProxyResolver(),
-		"strategy":        cfg.DNSStrategy(),
-		"raw":             cfg.DNS,
+		"config_path":             configPath,
+		"direct_resolver":         cfg.DirectResolver(),
+		"proxy_resolver":          cfg.ProxyResolver(),
+		"strategy":                cfg.DNSStrategy(),
+		"flush_webkit_networking": cfg.FlushWebKitNetworking(),
+		"raw":                     cfg.DNS,
 	}
 }
 

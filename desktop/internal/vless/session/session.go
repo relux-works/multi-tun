@@ -92,23 +92,24 @@ var (
 )
 
 type StartOptions struct {
-	Mode              string
-	Engine            string
-	BypassSuffixes    []string
-	InterfaceName     string
-	TunAddresses      []string
-	OverlayDNSActive  bool
-	OverlayDNSDomains []string
-	SystemDNSServers  []string
-	PrivilegedLaunch  config.PrivilegedLaunchConfig
-	Sidecars          []SidecarOptions
-	LogMaxLines       int
-	ResolvedServer    string
-	ResolvedAlias     string
-	ResolvedName      string
-	ResolvedID        string
-	ResolutionReason  string
-	SnapshotFetchedAt *time.Time
+	Mode                  string
+	Engine                string
+	BypassSuffixes        []string
+	InterfaceName         string
+	TunAddresses          []string
+	OverlayDNSActive      bool
+	OverlayDNSDomains     []string
+	SystemDNSServers      []string
+	FlushWebKitNetworking bool
+	PrivilegedLaunch      config.PrivilegedLaunchConfig
+	Sidecars              []SidecarOptions
+	LogMaxLines           int
+	ResolvedServer        string
+	ResolvedAlias         string
+	ResolvedName          string
+	ResolvedID            string
+	ResolutionReason      string
+	SnapshotFetchedAt     *time.Time
 }
 
 type SidecarOptions struct {
@@ -155,11 +156,12 @@ type CurrentSession struct {
 	DNSHandoffRestoreAuto    bool             `json:"dns_handoff_restore_auto,omitempty"`
 	// Start options a restart needs that are not otherwise recorded. Older
 	// records lack them; StartOptionsRecorded says whether they are present.
-	StartOptionsRecorded bool     `json:"start_options_recorded,omitempty"`
-	TunAddresses         []string `json:"tun_addresses,omitempty"`
-	OverlayDNSActive     bool     `json:"overlay_dns_active,omitempty"`
-	OverlayDNSDomains    []string `json:"overlay_dns_domains,omitempty"`
-	SystemDNSServers     []string `json:"system_dns_servers,omitempty"`
+	StartOptionsRecorded  bool     `json:"start_options_recorded,omitempty"`
+	TunAddresses          []string `json:"tun_addresses,omitempty"`
+	OverlayDNSActive      bool     `json:"overlay_dns_active,omitempty"`
+	OverlayDNSDomains     []string `json:"overlay_dns_domains,omitempty"`
+	SystemDNSServers      []string `json:"system_dns_servers,omitempty"`
+	FlushWebKitNetworking bool     `json:"flush_webkit_networking,omitempty"`
 }
 
 type SidecarSession struct {
@@ -1209,6 +1211,7 @@ func recordStartOptions(session *CurrentSession, options StartOptions) {
 	session.OverlayDNSActive = options.OverlayDNSActive
 	session.OverlayDNSDomains = append([]string(nil), options.OverlayDNSDomains...)
 	session.SystemDNSServers = append([]string(nil), options.SystemDNSServers...)
+	session.FlushWebKitNetworking = options.FlushWebKitNetworking
 }
 
 // ResolveLaunchMode returns the launch mode a start would use (auto resolves

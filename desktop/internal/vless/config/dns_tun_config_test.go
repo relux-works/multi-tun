@@ -19,6 +19,9 @@ func TestDeclarativeDirectDNSAndTUNDefaultsAndMerging(t *testing.T) {
 		if cfg.DNSStrategy() != "" {
 			t.Fatalf("expected empty default DNSStrategy, got %q", cfg.DNSStrategy())
 		}
+		if cfg.FlushWebKitNetworking() {
+			t.Fatal("expected default FlushWebKitNetworking=false")
+		}
 		if cfg.TunMTU() != DefaultTunMTU {
 			t.Fatalf("TunMTU() = %d, want %d", cfg.TunMTU(), DefaultTunMTU)
 		}
@@ -479,6 +482,34 @@ func TestScopedDNSAndPartialProxyResolverRegressions(t *testing.T) {
 		cfg.Current = &CurrentConfig{Server: "corp"}
 		if err := cfg.Validate(); !dsl.IsRefusal(err, dsl.RefusalInvalidDSL) {
 			t.Fatalf("expected refusal_invalid_dsl for openconnect server direct_resolver.type=local, got %v", err)
+		}
+	})
+
+	t.Run("dns.flush_webkit_networking merges across root, server, and profile overrides", func(t *testing.T) {
+		trueVal, falseVal := true, false
+		cfg := Default()
+		cfg.Source = SourceConfig{}
+		cfg.DNS.FlushWebKitNetworking = &trueVal
+		cfg.Servers = map[string]ServerConfig{
+			"egress": {
+				Source: SourceConfig{Mode: SourceModeProxy, URL: "https://example.invalid/sub"},
+				Engine: &EngineConfig{Type: EngineSingbox},
+				Profiles: map[string]ProfileConfig{
+					"us": {Selector: "US"},
+					"eu": {Selector: "EU", DNS: &DNSConfig{FlushWebKitNetworking: &falseVal}},
+				},
+			},
+		}
+		cfg.Current = &CurrentConfig{Server: "egress", Profile: "us"}
+		if !cfg.FlushWebKitNetworking() {
+			t.Fatal("expected egress/us to inherit root FlushWebKitNetworking=true")
+		}
+		effEU, _, err := cfg.Effective(SelectionOptions{Server: "egress", Profile: "eu"})
+		if err != nil {
+			t.Fatalf("Effective(eu) error: %v", err)
+		}
+		if effEU.FlushWebKitNetworking() {
+			t.Fatal("expected egress/eu profile override FlushWebKitNetworking=false")
 		}
 	})
 }

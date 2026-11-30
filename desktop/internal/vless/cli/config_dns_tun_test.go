@@ -169,6 +169,16 @@ func TestConfiguratorDNSTUNCommandsBatchAndLosslessPatching(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("dns strategy set failed code=%d stderr=%s", code, errOut)
 	}
+	code, out, errOut = run("tun-wave", "config", "dns", "webkit-flush", "set", "not-a-bool",
+		"--config", cfgPath, "--no-apply", "--json")
+	if code == 0 || !strings.Contains(out, string(dsl.RefusalInvalidDSL)) {
+		t.Fatalf("expected refusal for invalid webkit-flush bool: code=%d stdout=%s stderr=%s", code, out, errOut)
+	}
+	code, _, errOut = run("tun-wave", "config", "dns", "webkit-flush", "set", "true",
+		"--config", cfgPath, "--no-apply")
+	if code != 0 {
+		t.Fatalf("dns webkit-flush set true failed code=%d stderr=%s", code, errOut)
+	}
 	code, _, errOut = run("tun-wave", "config", "tun", "set",
 		"--mtu", "1380", "--stack", "mixed", "--fallback-address", "198.18.10.1/30",
 		"--config", cfgPath, "--no-apply")
@@ -206,7 +216,8 @@ func TestConfiguratorDNSTUNCommandsBatchAndLosslessPatching(t *testing.T) {
 	}
 	batchJSON := `[
 		{"op":"routing.processes.set","process_names":["corp-sync-agent","backup-helper"]},
-		{"op":"dns.strategy.set","strategy":"prefer_ipv4"}
+		{"op":"dns.strategy.set","strategy":"prefer_ipv4"},
+		{"op":"dns.webkit_flush.set","flush_webkit_networking":true}
 	]`
 	code, out, errOut = run("tun-wave-configurator", "batch", batchJSON, "--config", cfgPath, "--no-apply", "--json")
 	if code != 0 {
@@ -233,6 +244,9 @@ func TestConfiguratorDNSTUNCommandsBatchAndLosslessPatching(t *testing.T) {
 	}
 	if got := cfg.DNSStrategy(); got != "prefer_ipv4" {
 		t.Fatalf("loaded DNSStrategy = %q", got)
+	}
+	if !cfg.FlushWebKitNetworking() {
+		t.Fatal("expected loaded FlushWebKitNetworking = true")
 	}
 	if cfg.TunMTU() != 1380 || cfg.TunStack() != "mixed" || cfg.TunFallbackAddress() != "198.18.10.1/30" {
 		t.Fatalf("loaded TUN = mtu:%d stack:%q fallback:%q", cfg.TunMTU(), cfg.TunStack(), cfg.TunFallbackAddress())
