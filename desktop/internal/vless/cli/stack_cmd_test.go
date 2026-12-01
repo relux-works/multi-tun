@@ -66,7 +66,7 @@ func stackCLIConfig(t *testing.T) (string, config.ProjectConfig) {
 	cfg.Current = &config.CurrentConfig{Server: "amnezia", Profile: "us"}
 	cfg.Servers = map[string]config.ServerConfig{
 		"amnezia": {Engine: &config.EngineConfig{Type: config.EngineVLESS}, Source: config.SourceConfig{Mode: config.SourceModeDirect, URL: amneziaTestURI}, Profiles: map[string]config.ProfileConfig{"us": {Selector: "USA"}, "de": {Selector: "DE"}}},
-		"corp-a":     {Engine: &config.EngineConfig{Type: config.EngineOpenConnect}, Source: config.SourceConfig{Mode: config.SourceModeOpenConnect}, OpenConnect: &config.OpenConnectServerConfig{ServerURL: "https://vpn.example"}, Profiles: map[string]config.ProfileConfig{"outside": {OpenConnect: &openconnectcfg.ProfileConfig{Name: "Native Outside"}}}},
+		"corp-a":  {Engine: &config.EngineConfig{Type: config.EngineOpenConnect}, Source: config.SourceConfig{Mode: config.SourceModeOpenConnect}, OpenConnect: &config.OpenConnectServerConfig{ServerURL: "https://vpn.example"}, Profiles: map[string]config.ProfileConfig{"outside": {OpenConnect: &openconnectcfg.ProfileConfig{Name: "Native Outside"}}}},
 	}
 	path := filepath.Join(dir, "config.json")
 	if _, err := config.SaveConfig(path, cfg); err != nil {

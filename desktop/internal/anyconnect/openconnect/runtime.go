@@ -786,17 +786,24 @@ func supplementalResolverSpecForConnect(mode string, server string, options Conn
 		probeHosts := []string{
 			"gitlab.services.corp.example",
 		}
-		hasCorp, hasCorpExample := false, false
-		for _, d := range domains {
-			switch strings.ToLower(strings.TrimSpace(d)) {
-			case "corp-a.ru":
-				hasCorp = true
-			case "corp.example":
-				hasCorpExample = true
+		if serverSpec == nil && len(domains) > 0 {
+			hasCorpExample := false
+			bestDomain := ""
+			for _, d := range domains {
+				clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(d)), ".")
+				if clean == "" {
+					continue
+				}
+				if clean == "corp.example" {
+					hasCorpExample = true
+				}
+				if bestDomain == "" || strings.Count(clean, ".") < strings.Count(bestDomain, ".") {
+					bestDomain = clean
+				}
 			}
-		}
-		if hasCorp && !hasCorpExample {
-			probeHosts = []string{"gitlab.services.corp-a.ru"}
+			if !hasCorpExample && bestDomain != "" {
+				probeHosts = []string{"gitlab.services." + bestDomain}
+			}
 		}
 		return &supplementalResolverSpec{
 			Label:                "split-include",

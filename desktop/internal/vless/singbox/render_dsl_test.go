@@ -20,12 +20,12 @@ func TestRenderCompilesCompositeDSLRulesToNativeSingBoxAndParity(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.Catalog = map[string]config.CatalogEntry{
-		"bank-labels":   {When: `labelPrefix("t-", "banka", "bankb", "fina", "alfa", "finx", "shopa")`},
+		"bank-labels":   {When: `labelPrefix("fin-", "banka", "bankb", "fina", "finb", "finx", "shopa")`},
 		"bank-keywords": {When: `contains("banka", "fin-static", "bankb", "fina-online", "finb-online")`},
 	}
 	cfg.Routing.Rules = []config.RoutingRule{
 		{
-			ID:     "ru-banks-com",
+			ID:     "fin-com",
 			When:   `satisfiesAll(hasSuffix(".com", ".st"), satisfiesAny(ref("bank-labels"), ref("bank-keywords")))`,
 			Action: config.RoutingActionDirect,
 		},

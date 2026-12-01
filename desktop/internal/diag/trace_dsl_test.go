@@ -30,7 +30,7 @@ func TestEvaluateSingBoxLogicalAndRegexAndRejectRules(t *testing.T) {
 							"type": "logical",
 							"mode": "or",
 							"rules": [
-								{"domain_regex": ["(^|\\.)(t-|banka|bankb|fina|alfa|finx|shopa)[^.]*"]},
+								{"domain_regex": ["(^|\\.)(fin-|banka|bankb|fina|finb|finx|shopa)[^.]*"]},
 								{"domain_keyword": ["banka", "fin-static"]}
 							]
 						}
@@ -54,7 +54,7 @@ func TestEvaluateSingBoxLogicalAndRegexAndRejectRules(t *testing.T) {
 							"type": "logical",
 							"mode": "or",
 							"rules": [
-								{"domain_regex": ["(^|\\.)(t-|banka|bankb|fina|alfa|finx|shopa)[^.]*"]},
+								{"domain_regex": ["(^|\\.)(fin-|banka|bankb|fina|finb|finx|shopa)[^.]*"]},
 								{"domain_keyword": ["banka", "fin-static"]}
 							]
 						}
@@ -136,7 +136,7 @@ func TestTraceEvaluatesFailClosedWhenAndDSLRule(t *testing.T) {
 						Outbound:      "direct",
 						DNSServer:     "dns-direct",
 						MatchedSource: "routing.rules",
-						MatchedRuleID: "ru-banks-com",
+						MatchedRuleID: "fin-com",
 					}
 				},
 			}
@@ -155,7 +155,7 @@ func TestTraceEvaluatesFailClosedWhenAndDSLRule(t *testing.T) {
 	if !report.Guard.HostProtected || report.Guard.MatchedService != "dsl-guard" {
 		t.Fatalf("expected fail_closed when match in Trace, got %+v", report.Guard)
 	}
-	if report.DSLRule == nil || report.DSLRule.MatchedRuleID != "ru-banks-com" {
+	if report.DSLRule == nil || report.DSLRule.MatchedRuleID != "fin-com" {
 		t.Fatalf("expected DSLRule populated in Trace, got %+v", report.DSLRule)
 	}
 }

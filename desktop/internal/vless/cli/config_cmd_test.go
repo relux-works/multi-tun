@@ -124,8 +124,8 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 	}
 	code, out, errOut := run("wave-tun", "config", "rule", "upsert",
 		"--config", cfgPath,
-		"--id", "ru-banks-com",
-		"--when", `satisfiesAll(hasSuffix(".com", ".st"), satisfiesAny(labelPrefix("t-", "banka", "bankb", "fina", "alfa", "finx", "shopa"), contains("banka", "fin-static", "bankb", "fina-online", "finb-online")))`,
+		"--id", "fin-com",
+		"--when", `satisfiesAll(hasSuffix(".com", ".st"), satisfiesAny(labelPrefix("fin-", "banka", "bankb", "fina", "finb", "finx", "shopa"), contains("banka", "fin-static", "bankb", "fina-online", "finb-online")))`,
 		"--action", "direct",
 		"--description", "RU banks on .com/.st",
 		"--dry-run", "--json")
@@ -140,8 +140,8 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 	// 2. Real atomic upsert via `wave-tun config rule upsert --no-apply`
 	code, out, errOut = run("wave-tun", "config", "rule", "upsert",
 		"--config", cfgPath,
-		"--id", "ru-banks-com",
-		"--when", `satisfiesAll(hasSuffix(".com", ".st"), satisfiesAny(labelPrefix("t-", "banka", "bankb", "fina", "alfa", "finx", "shopa"), contains("banka", "fin-static", "bankb", "fina-online", "finb-online")))`,
+		"--id", "fin-com",
+		"--when", `satisfiesAll(hasSuffix(".com", ".st"), satisfiesAny(labelPrefix("fin-", "banka", "bankb", "fina", "finb", "finx", "shopa"), contains("banka", "fin-static", "bankb", "fina-online", "finb-online")))`,
 		"--action", "direct",
 		"--description", "RU banks on .com/.st",
 		"--no-apply")
@@ -165,7 +165,7 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &env); err != nil {
 			t.Fatalf("eval JSON decode: %v\n%s", err, out)
 		}
-		if env.Result.Action != "direct" || env.Result.Outbound != "direct" || env.Result.DNSServer != "dns-direct" || env.Result.MatchedRuleID != "ru-banks-com" {
+		if env.Result.Action != "direct" || env.Result.Outbound != "direct" || env.Result.DNSServer != "dns-direct" || env.Result.MatchedRuleID != "fin-com" {
 			t.Fatalf("eval %s unexpected result: %+v", host, env.Result)
 		}
 	}
@@ -252,7 +252,7 @@ func TestConfiguratorMutationsRefusalsDryRunAnd0600Perms(t *testing.T) {
 	}
 
 	// 7. Delete rule cleanly
-	code, out, errOut = run("wave-tun", "config", "rule", "delete", "--config", cfgPath, "--id", "ru-banks-com", "--no-apply")
+	code, out, errOut = run("wave-tun", "config", "rule", "delete", "--config", cfgPath, "--id", "fin-com", "--no-apply")
 	if code != 0 {
 		t.Fatalf("rule delete failed: code=%d out=%s err=%s", code, out, errOut)
 	}

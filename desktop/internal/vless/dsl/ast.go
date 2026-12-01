@@ -73,7 +73,7 @@ func SchemaOperators() []OperatorSpec {
 			MinArgs:       1,
 			SingBoxTarget: `{"type":"logical","mode":"and","rules":[...]}`,
 			Description:   "Matches when all child predicates evaluate to true.",
-			Example:       `satisfiesAll(hasSuffix(".com"), labelPrefix("t-", "banka"))`,
+			Example:       `satisfiesAll(hasSuffix(".com"), labelPrefix("fin-", "banka"))`,
 		},
 		{
 			Name:          string(OpAny),
@@ -83,7 +83,7 @@ func SchemaOperators() []OperatorSpec {
 			MinArgs:       1,
 			SingBoxTarget: `{"type":"logical","mode":"or","rules":[...]}`,
 			Description:   "Matches when any child predicate evaluates to true.",
-			Example:       `satisfiesAny(labelPrefix("t-", "banka"), contains("fin-static"))`,
+			Example:       `satisfiesAny(labelPrefix("fin-", "banka"), contains("fin-static"))`,
 		},
 		{
 			Name:          string(OpNot),
@@ -125,7 +125,7 @@ func SchemaOperators() []OperatorSpec {
 			MinArgs:        1,
 			SingBoxTarget:  `{"domain_regex":["(^|\\.)(p1|p2)[^.]*"]}`,
 			Description:    "Matches when any dot-separated hostname label starts with one of the prefixes.",
-			Example:        `labelPrefix("t-", "banka", "bankb", "fina", "alfa", "finx")`,
+			Example:        `labelPrefix("fin-", "banka", "bankb", "fina", "finb", "finx")`,
 		},
 		{
 			Name:           string(OpContains),
@@ -158,7 +158,7 @@ func SchemaOperators() []OperatorSpec {
 			MinArgs:        1,
 			SingBoxTarget:  `{"domain_regex":[...]}`,
 			Description:    "Matches normalized hostname against Go/RE2 regular expression(s).",
-			Example:        `matches("(^|\\.)t(bank|-static)[^.]*\\.com$")`,
+			Example:        `matches("(^|\\.)fin(a|-static)[^.]*\\.com$")`,
 		},
 		{
 			Name:           string(OpInCIDR),

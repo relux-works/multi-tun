@@ -1392,7 +1392,7 @@ func unifiedConfigFixture() ProjectConfig {
 	cfg.Current = &CurrentConfig{Server: "amnezia", Profile: "us"}
 	cfg.Servers = map[string]ServerConfig{
 		"amnezia": {Engine: &EngineConfig{Type: EngineVLESSReality}, Source: SourceConfig{Mode: SourceModeDirect, URL: "vless://id@203.0.113.2:443"}, Profiles: map[string]ProfileConfig{"us": {Selector: "US"}, "de": {Selector: "DE"}}},
-		"corp-a":     {Engine: &EngineConfig{Type: EngineOpenConnect}, Source: SourceConfig{Mode: SourceModeOpenConnect}, OpenConnect: &OpenConnectServerConfig{ServerURL: "https://vpn.example", PAC: &openconnectcfg.PACConfig{Rewrites: []openconnectcfg.PACRewriteRule{{Host: "portal.corp-a.ru", Return: "DIRECT"}}}}, Profiles: map[string]ProfileConfig{"outside": {OpenConnect: &OpenConnectProfileConfig{Name: "Native Outside", Mode: "split-include"}}}},
+		"corp-a":  {Engine: &EngineConfig{Type: EngineOpenConnect}, Source: SourceConfig{Mode: SourceModeOpenConnect}, OpenConnect: &OpenConnectServerConfig{ServerURL: "https://vpn.example", PAC: &openconnectcfg.PACConfig{Rewrites: []openconnectcfg.PACRewriteRule{{Host: "portal.corp-a.ru", Return: "DIRECT"}}}}, Profiles: map[string]ProfileConfig{"outside": {OpenConnect: &OpenConnectProfileConfig{Name: "Native Outside", Mode: "split-include"}}}},
 	}
 	return cfg
 }

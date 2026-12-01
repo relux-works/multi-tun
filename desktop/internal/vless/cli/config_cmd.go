@@ -271,8 +271,8 @@ func (a *App) runConfigGuide(args []string) int {
 			"config_path":    resolvedPath,
 			"operators":      dsl.SchemaOperators(),
 			"examples": []string{
-				`satisfiesAll(hasSuffix(".com"), labelPrefix("t-", "banka"))`,
-				`satisfiesAll(hasSuffix(".com", ".st"), satisfiesAny(labelPrefix("t-", "banka", "bankb", "fina", "alfa", "finx", "shopa"), contains("banka", "fin-static", "bankb", "fina-online", "finb-online")))`,
+				`satisfiesAll(hasSuffix(".com"), labelPrefix("fin-", "banka"))`,
+				`satisfiesAll(hasSuffix(".com", ".st"), satisfiesAny(labelPrefix("fin-", "banka", "bankb", "fina", "finb", "finx", "shopa"), contains("banka", "fin-static", "bankb", "fina-online", "finb-online")))`,
 				`satisfiesAll(ref("ai-providers"), not(inTunnel("amnezia/us", "phantombot/us")))`,
 			},
 			"refusal_codes": []string{
@@ -305,8 +305,8 @@ func (a *App) runConfigGuide(args []string) int {
 	}
 	fmt.Fprintln(a.stdout)
 	fmt.Fprintln(a.stdout, "## Composite Examples")
-	fmt.Fprintln(a.stdout, "- `satisfiesAll(hasSuffix(\".com\"), labelPrefix(\"t-\", \"banka\"))`")
-	fmt.Fprintln(a.stdout, "- `satisfiesAll(hasSuffix(\".com\", \".st\"), satisfiesAny(labelPrefix(\"t-\", \"banka\", \"bankb\", \"fina\", \"alfa\", \"finx\", \"shopa\"), contains(\"banka\", \"fin-static\", \"bankb\", \"fina-online\", \"finb-online\")))`")
+	fmt.Fprintln(a.stdout, "- `satisfiesAll(hasSuffix(\".com\"), labelPrefix(\"fin-\", \"banka\"))`")
+	fmt.Fprintln(a.stdout, "- `satisfiesAll(hasSuffix(\".com\", \".st\"), satisfiesAny(labelPrefix(\"fin-\", \"banka\", \"bankb\", \"fina\", \"finb\", \"finx\", \"shopa\"), contains(\"banka\", \"fin-static\", \"bankb\", \"fina-online\", \"finb-online\")))`")
 	fmt.Fprintln(a.stdout, "- `satisfiesAll(ref(\"ai-providers\"), not(inTunnel(\"amnezia/us\", \"phantombot/us\")))`")
 	fmt.Fprintln(a.stdout)
 

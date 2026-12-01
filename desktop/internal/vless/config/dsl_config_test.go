@@ -39,13 +39,13 @@ func TestCatalogAndRoutingRulesValidationAndRefusalCodes(t *testing.T) {
 	t.Run("valid catalog, routing.rules, and fail_closed when", func(t *testing.T) {
 		cfg := base()
 		cfg.Catalog = map[string]CatalogEntry{
-			"ru-banks-labels": {When: `labelPrefix("t-", "banka", "bankb", "fina", "alfa", "finx")`},
-			"trusted-us":      {Tunnels: []string{"amnezia/us", "phantombot/us"}, Description: "Trusted US egress"},
+			"fin-labels": {When: `labelPrefix("fin-", "banka", "bankb", "fina", "finb", "finx")`},
+			"trusted-us": {Tunnels: []string{"amnezia/us", "phantombot/us"}, Description: "Trusted US egress"},
 		}
 		cfg.Routing.Rules = []RoutingRule{
 			{
-				ID:          "ru-banks-com",
-				When:        `satisfiesAll(hasSuffix(".com", ".st"), satisfiesAny(ref("ru-banks-labels"), contains("fin-static")))`,
+				ID:          "fin-com",
+				When:        `satisfiesAll(hasSuffix(".com", ".st"), satisfiesAny(ref("fin-labels"), contains("fin-static")))`,
 				Action:      RoutingActionDirect,
 				Description: "Route Russian bank .com/.st domains direct",
 			},
@@ -226,8 +226,8 @@ func TestEvalHostPrecedenceAndExplainTrace(t *testing.T) {
 	cfg.Routing.BypassExcludes = []string{"t.me"}
 	cfg.Routing.Rules = []RoutingRule{
 		{
-			ID:     "ru-banks-com",
-			When:   `satisfiesAll(hasSuffix(".com", ".st"), satisfiesAny(labelPrefix("t-", "banka", "bankb", "fina", "alfa", "finx", "shopa"), contains("banka", "fin-static", "bankb", "fina-online", "finb-online")))`,
+			ID:     "fin-com",
+			When:   `satisfiesAll(hasSuffix(".com", ".st"), satisfiesAny(labelPrefix("fin-", "banka", "bankb", "fina", "finb", "finx", "shopa"), contains("banka", "fin-static", "bankb", "fina-online", "finb-online")))`,
 			Action: RoutingActionDirect,
 		},
 	}
@@ -240,7 +240,7 @@ func TestEvalHostPrecedenceAndExplainTrace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Action != RoutingActionDirect || res.Outbound != "direct" || res.DNSServer != "dns-direct" || res.MatchedRuleID != "ru-banks-com" || res.WinningTrace == nil || !res.WinningTrace.Matched {
+	if res.Action != RoutingActionDirect || res.Outbound != "direct" || res.DNSServer != "dns-direct" || res.MatchedRuleID != "fin-com" || res.WinningTrace == nil || !res.WinningTrace.Matched {
 		t.Fatalf("unexpected eval result for secure.banka-online.com: %+v", res)
 	}
 

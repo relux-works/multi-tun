@@ -65,7 +65,7 @@ everything else                    ──→  en0 (Wi-Fi/LAN)    ──→  inte
 | Name | Address | Backup servers |
 |------|---------|---------------|
 | Region A Outside | `vpn-gw1.corp.example/outside` | vpn-gw2.corp.example, vpn-gw3.corp.example |
-| Work Outside | `vpn-gw2.corp.example/outside` | vpn-gw1.corp.example, vpn-gw3.corp.example |
+| Region B Outside | `vpn-gw2.corp.example/outside` | vpn-gw1.corp.example, vpn-gw3.corp.example |
 | Region C Outside | `vpn-gw3.corp.example/outside` | vpn-gw2.corp.example, vpn-gw1.corp.example |
 
 Resolved IPs (as of 2026-03-23):
@@ -109,9 +109,9 @@ Location: `~/.scripts/corp-vpn`
 ### Usage
 
 ```bash
-corp-vpn              # connect via Work Outside (default)
-corp-vpn region-a          # connect via Region A Outside
-corp-vpn dv           # connect via Region C Outside
+corp-vpn              # connect via Region B Outside (default)
+corp-vpn region-a     # connect via Region A Outside
+corp-vpn region-c     # connect via Region C Outside
 corp-vpn disconnect   # disconnect
 corp-vpn status       # show connection status & routes
 corp-vpn routes       # show configured corporate subnets
@@ -147,7 +147,7 @@ corp-vpn
 
 ### What happens on connect
 
-1. `openconnect` establishes tunnel to `vpn-gw2.corp.example/outside` (Work)
+1. `openconnect` establishes tunnel to `vpn-gw2.corp.example/outside` (Region B)
 2. `vpn-slice` is called instead of default vpnc-script
 3. vpn-slice adds routes **only** for the example corporate subnets listed above
 4. vpn-slice configures DNS for `*.corp.example` domains to use VPN DNS server

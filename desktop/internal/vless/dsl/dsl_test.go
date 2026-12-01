@@ -22,8 +22,8 @@ func TestParseOperatorsAliasesAndOptionalTarget(t *testing.T) {
 		{`hasSuffix(".рф.")`, `hasSuffix(".xn--p1ai")`},
 		{`hasPrefix("secure.")`, `hasPrefix("secure.")`},
 		{`prefix(host, "Secure.")`, `hasPrefix("secure.")`},
-		{`labelPrefix("t-", "banka")`, `labelPrefix("t-", "banka")`},
-		{`labelPrefix(host, "t-", "Banka")`, `labelPrefix("t-", "banka")`},
+		{`labelPrefix("fin-", "banka")`, `labelPrefix("fin-", "banka")`},
+		{`labelPrefix(host, "fin-", "Banka")`, `labelPrefix("fin-", "banka")`},
 		{`contains("banka", "fin-static")`, `contains("banka", "fin-static")`},
 		{`keyword(host, "banka")`, `contains("banka")`},
 		{`equals("secure.banka-online.com.")`, `equals("secure.banka-online.com")`},
@@ -35,8 +35,8 @@ func TestParseOperatorsAliasesAndOptionalTarget(t *testing.T) {
 		{`inTunnel("amnezia/us", "phantombot/us")`, `inTunnel("amnezia/us", "phantombot/us")`},
 		{`inTunnel(tunnel, "Amnezia/US")`, `inTunnel("amnezia/us")`},
 		{`ref("ru-banks")`, `ref("ru-banks")`},
-		{`all(hasSuffix(".com"), any(labelPrefix("t-"), contains("banka")), not(equals("evil.com")))`,
-			`satisfiesAll(hasSuffix(".com"), satisfiesAny(labelPrefix("t-"), contains("banka")), not(equals("evil.com")))`},
+		{`all(hasSuffix(".com"), any(labelPrefix("fin-"), contains("banka")), not(equals("evil.com")))`,
+			`satisfiesAll(hasSuffix(".com"), satisfiesAny(labelPrefix("fin-"), contains("banka")), not(equals("evil.com")))`},
 	}
 
 	for _, tc := range cases {
@@ -142,7 +142,7 @@ func TestCatalogResolveCyclesDiamondAndUnknownRef(t *testing.T) {
 	// Valid diamond DAG: a -> (b, c), b -> d, c -> d
 	cat, err := ParseAndResolveCatalog(map[string]string{
 		"d": `hasSuffix(".com")`,
-		"b": `satisfiesAll(ref("d"), labelPrefix("t-"))`,
+		"b": `satisfiesAll(ref("d"), labelPrefix("fin-"))`,
 		"c": `satisfiesAll(ref("d"), contains("banka"))`,
 		"a": `satisfiesAny(ref("b"), ref("c"))`,
 	})
@@ -220,7 +220,7 @@ func TestValidateTunnels(t *testing.T) {
 func TestEvalCompositeFounderBankVectors(t *testing.T) {
 	t.Parallel()
 
-	ruBanksCom, err := Parse(`satisfiesAll(hasSuffix(".com", ".st"), satisfiesAny(labelPrefix("t-", "banka", "bankb", "fina", "alfa", "finx", "shopa"), contains("banka", "fin-static", "bankb", "fina-online", "finb-online")))`)
+	finCom, err := Parse(`satisfiesAll(hasSuffix(".com", ".st"), satisfiesAny(labelPrefix("fin-", "banka", "bankb", "fina", "finb", "finx", "shopa"), contains("banka", "fin-static", "bankb", "fina-online", "finb-online")))`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,9 +235,9 @@ func TestEvalCompositeFounderBankVectors(t *testing.T) {
 		"fin-static.com",
 	}
 	for _, host := range positives {
-		ok, trace := ruBanksCom.Eval(EvalContext{Host: host})
+		ok, trace := finCom.Eval(EvalContext{Host: host})
 		if !ok || !trace.Matched {
-			t.Fatalf("expected %q to match ru-banks-com, trace=%+v", host, trace)
+			t.Fatalf("expected %q to match fin-com, trace=%+v", host, trace)
 		}
 	}
 	negatives := []string{
@@ -250,23 +250,23 @@ func TestEvalCompositeFounderBankVectors(t *testing.T) {
 		"1.1.1.1",
 	}
 	for _, host := range negatives {
-		ok, _ := ruBanksCom.Eval(EvalContext{Host: host})
+		ok, _ := finCom.Eval(EvalContext{Host: host})
 		if ok {
-			t.Fatalf("expected %q NOT to match ru-banks-com", host)
+			t.Fatalf("expected %q NOT to match fin-com", host)
 		}
 	}
 
 	// Verify labelPrefix strictly anchors at label boundaries (does NOT match "nonbanka.com"),
 	// unlike contains("banka").
-	labelOnly, err := Parse(`satisfiesAll(hasSuffix(".com"), labelPrefix("t-", "banka"))`)
+	labelOnly, err := Parse(`satisfiesAll(hasSuffix(".com"), labelPrefix("fin-", "banka"))`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := labelOnly.Eval(EvalContext{Host: "nonbanka.com"}); ok {
-		t.Fatal(`expected labelPrefix("t-", "banka") NOT to match "nonbanka.com"`)
+		t.Fatal(`expected labelPrefix("fin-", "banka") NOT to match "nonbanka.com"`)
 	}
 	if ok, _ := labelOnly.Eval(EvalContext{Host: "secure.fin-static-online.com"}); !ok {
-		t.Fatal(`expected labelPrefix("t-", "banka") to match "secure.fin-static-online.com"`)
+		t.Fatal(`expected labelPrefix("fin-", "banka") to match "secure.fin-static-online.com"`)
 	}
 }
 
@@ -298,7 +298,7 @@ func TestCompileSingBoxLogicalRulesAndExactRegex(t *testing.T) {
 	t.Parallel()
 
 	// Exact founder prompt example:
-	expr, err := Parse(`satisfiesAll(hasSuffix(".com"), labelPrefix("t-", "banka", "bankb", "fina", "alfa", "finx"))`)
+	expr, err := Parse(`satisfiesAll(hasSuffix(".com"), labelPrefix("fin-", "banka", "bankb", "fina", "finb", "finx"))`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +307,7 @@ func TestCompileSingBoxLogicalRulesAndExactRegex(t *testing.T) {
 		"mode": "and",
 		"rules": []any{
 			map[string]any{"domain_suffix": []string{".com"}},
-			map[string]any{"domain_regex": []string{`(^|\.)(t-|banka|bankb|fina|alfa|finx)[^.]*`}},
+			map[string]any{"domain_regex": []string{`(^|\.)(fin-|banka|bankb|fina|finb|finx)[^.]*`}},
 		},
 	}
 	for _, stage := range []string{"route", "dns"} {

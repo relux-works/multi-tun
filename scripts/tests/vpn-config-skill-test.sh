@@ -21,8 +21,8 @@ fail() {
 jq empty "$SKILL_DIR/assets/openconnect-tun-config.template.json"
 jq empty "$SKILL_DIR/assets/vless-tun-config.template.json"
 
-if rg -ni 'corp-a|corp-a|dance|dense|fortinetz|freedom|work|region-a' "$SKILL_DIR" >/dev/null; then
-  fail 'skill contains a forbidden provider-specific name'
+if rg -ni 'dance|dense|fortinetz|freedom|[a-z0-9-]+\.[a-z0-9-]+\.ru\b' "$SKILL_DIR" >/dev/null; then
+  fail 'skill contains a forbidden provider-specific or non-example corporate name'
 fi
 
 decoded="$(printf '%s' "$MIGRATION_URL" | python3 "$SKILL_DIR/scripts/decode-google-auth-migration.py" --issuer 'Example Issuer')"
