@@ -364,7 +364,11 @@ if [[ "$CROSS_BUILD_ONLY" == "1" ]]; then
 fi
 
 echo "Building $VPN_AUTH_CLI_NAME binary..."
-swift build -c release --package-path "$VPN_AUTH_PACKAGE_DIR"
+if ! swift build -c release --package-path "$VPN_AUTH_PACKAGE_DIR"; then
+  echo "  Retrying $VPN_AUTH_CLI_NAME build after cleaning stale SwiftPM cache..."
+  swift package --package-path "$VPN_AUTH_PACKAGE_DIR" clean >/dev/null 2>&1 || rm -rf "$VPN_AUTH_PACKAGE_DIR/.build"
+  swift build -c release --package-path "$VPN_AUTH_PACKAGE_DIR"
+fi
 VPN_AUTH_RELEASE_BIN="$(resolve_swift_release_binary "$VPN_AUTH_PACKAGE_DIR" "$VPN_AUTH_CLI_NAME")" || {
   echo "  ERROR: built $VPN_AUTH_CLI_NAME binary was not found under $VPN_AUTH_PACKAGE_DIR/.build"
   exit 1
@@ -372,23 +376,46 @@ VPN_AUTH_RELEASE_BIN="$(resolve_swift_release_binary "$VPN_AUTH_PACKAGE_DIR" "$V
 cp "$VPN_AUTH_RELEASE_BIN" "$VPN_AUTH_OUTPUT_PATH"
 chmod +x "$VPN_AUTH_OUTPUT_PATH"
 
+install_standalone_binary() {
+  local src_path="$1"
+  local dest_name="$2"
+  local stage_dir="$BIN_DIR/.${dest_name}.stage.$$"
+  mkdir -p "$stage_dir"
+  cp "$src_path" "$stage_dir/$dest_name"
+  chmod 0755 "$stage_dir/$dest_name"
+  if [[ "$HOST_OS" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
+    codesign -f -s - -i "$dest_name" "$stage_dir/$dest_name" >/dev/null 2>&1 || true
+  fi
+  mv -f "$stage_dir/$dest_name" "$BIN_DIR/$dest_name"
+  rmdir "$stage_dir" 2>/dev/null || rm -rf "$stage_dir"
+}
+
+install_relative_alias() {
+  local target_name="$1"
+  local alias_name="$2"
+  local tmp_link="$BIN_DIR/.${alias_name}.link.$$"
+  rm -f "$tmp_link"
+  ln -s "$target_name" "$tmp_link"
+  mv -f "$tmp_link" "$BIN_DIR/$alias_name"
+}
+
 mkdir -p "$BIN_DIR"
-ln -sf "$VLESS_OUTPUT_PATH" "$BIN_DIR/$VLESS_CLI_NAME"
-ln -sf "$VLESS_CLI_NAME" "$BIN_DIR/$CONFIGURATOR_CLI_NAME"
-ln -sf "$VLESS_CLI_NAME" "$BIN_DIR/$TUN_WAVE_COMPAT_NAME"
-ln -sf "$VLESS_CLI_NAME" "$BIN_DIR/$TUN_WAVE_CONFIGURATOR_COMPAT_NAME"
-ln -sf "$VLESS_CLI_NAME" "$BIN_DIR/$VLESS_COMPAT_NAME"
+install_standalone_binary "$VLESS_OUTPUT_PATH" "$VLESS_CLI_NAME"
+install_relative_alias "$VLESS_CLI_NAME" "$CONFIGURATOR_CLI_NAME"
+install_relative_alias "$VLESS_CLI_NAME" "$TUN_WAVE_COMPAT_NAME"
+install_relative_alias "$VLESS_CLI_NAME" "$TUN_WAVE_CONFIGURATOR_COMPAT_NAME"
+install_relative_alias "$VLESS_CLI_NAME" "$VLESS_COMPAT_NAME"
 ln -sf "$VLESS_CLI_NAME" "$PROJECT_ROOT/$TUN_WAVE_COMPAT_NAME"
 ln -sf "$VLESS_CLI_NAME" "$PROJECT_ROOT/$VLESS_COMPAT_NAME"
-ln -sf "$SSH_PROXY_OUTPUT_PATH" "$BIN_DIR/$SSH_PROXY_CLI_NAME"
+install_standalone_binary "$SSH_PROXY_OUTPUT_PATH" "$SSH_PROXY_CLI_NAME"
 if [[ -f "$OPENCONNECT_OUTPUT_PATH" ]]; then
-  ln -sf "$OPENCONNECT_OUTPUT_PATH" "$BIN_DIR/$OPENCONNECT_CLI_NAME"
+  install_standalone_binary "$OPENCONNECT_OUTPUT_PATH" "$OPENCONNECT_CLI_NAME"
 fi
-ln -sf "$DUMP_OUTPUT_PATH" "$BIN_DIR/$DUMP_CLI_NAME"
-ln -sf "$DUMP_OUTPUT_PATH" "$BIN_DIR/$CISCO_DUMP_COMPAT_NAME"
-ln -sf "$VPN_CORE_OUTPUT_PATH" "$BIN_DIR/$VPN_CORE_CLI_NAME"
-ln -sf "$ANDROID_RELEASE_OUTPUT_PATH" "$BIN_DIR/$ANDROID_RELEASE_CLI_NAME"
-ln -sf "$VPN_AUTH_OUTPUT_PATH" "$BIN_DIR/$VPN_AUTH_CLI_NAME"
+install_standalone_binary "$DUMP_OUTPUT_PATH" "$DUMP_CLI_NAME"
+install_relative_alias "$DUMP_CLI_NAME" "$CISCO_DUMP_COMPAT_NAME"
+install_standalone_binary "$VPN_CORE_OUTPUT_PATH" "$VPN_CORE_CLI_NAME"
+install_standalone_binary "$ANDROID_RELEASE_OUTPUT_PATH" "$ANDROID_RELEASE_CLI_NAME"
+install_standalone_binary "$VPN_AUTH_OUTPUT_PATH" "$VPN_AUTH_CLI_NAME"
 echo "  Binary -> $BIN_DIR/$VLESS_CLI_NAME"
 echo "  Alias  -> $BIN_DIR/$CONFIGURATOR_CLI_NAME"
 echo "  Alias  -> $BIN_DIR/$TUN_WAVE_COMPAT_NAME"

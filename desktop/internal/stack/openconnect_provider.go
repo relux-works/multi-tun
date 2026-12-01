@@ -24,13 +24,14 @@ type OpenConnectProvider struct {
 	Config           config.ProjectConfig
 	ProgressWriter   io.Writer
 	// Hooks are instance-local: offline tests never need host credential access.
-	LoadConfig   func(string) (openconnectcfg.Config, string, error)
-	LookupSecret func(string) (string, error)
-	LookupIP     func(context.Context, string) ([]net.IPAddr, error)
-	Connect      func(openconnect.ConnectOptions) (openconnect.ConnectResult, error)
-	StopSession  func(string, time.Duration) (openconnect.CurrentSession, string, error)
-	LoadSession  func(string) (openconnect.CurrentSession, error)
-	SessionAlive func(openconnect.CurrentSession) (bool, int, error)
+	LoadConfig     func(string) (openconnectcfg.Config, string, error)
+	LookupSecret   func(string) (string, error)
+	LookupIP       func(context.Context, string) ([]net.IPAddr, error)
+	PreflightTools func(openconnect.ConnectOptions) error
+	Connect        func(openconnect.ConnectOptions) (openconnect.ConnectResult, error)
+	StopSession    func(string, time.Duration) (openconnect.CurrentSession, string, error)
+	LoadSession    func(string) (openconnect.CurrentSession, error)
+	SessionAlive   func(openconnect.CurrentSession) (bool, int, error)
 }
 type openConnectPrepared struct {
 	Options  openconnect.ConnectOptions
@@ -235,6 +236,17 @@ func (p *OpenConnectProvider) Prepare(ctx context.Context, spec MemberSpec, peer
 		}
 	default:
 		return PreparedMember{}, errors.New("unknown openconnect second factor mode")
+	}
+	// Fail fast on missing or broken required tools (openconnect, vpn-auth,
+	// vpn-slice) before any DNS resolution, hostscan, or Order-B reconciliation.
+	preflight := p.PreflightTools
+	if preflight == nil && p.Connect == nil {
+		preflight = openconnect.PreflightTools
+	}
+	if preflight != nil {
+		if err := preflight(options); err != nil {
+			return PreparedMember{}, err
+		}
 	}
 	// Resolve all authentication gateways before Order-B's first reconciliation.
 	// Failure refuses the operation before auth; routing an unexcluded gateway

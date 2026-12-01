@@ -177,6 +177,10 @@ func newDiagnosticsDeps(path string, timeout time.Duration) diag.Deps {
 		load()
 		return diagnosticSessions(cfg, cfgErr == nil)
 	}
+	d.Tools = func(context.Context) []diag.ToolHealth {
+		load()
+		return diagnosticTools(cfg, cfgErr == nil)
+	}
 	d.ScutilDNS = func(ctx context.Context) (string, error) {
 		out, err := exec.CommandContext(ctx, "/usr/sbin/scutil", "--dns").CombinedOutput()
 		return string(out), err
@@ -214,6 +218,116 @@ func newDiagnosticsDeps(path string, timeout time.Duration) diag.Deps {
 		return collectCoexistenceHealth(ctx, cfg, cfgErr == nil, resolverFiles, d.ResolveIP)
 	}
 	return d
+}
+
+func diagnosticTools(cfg config.ProjectConfig, cfgLoaded bool) []diag.ToolHealth {
+	if !cfgLoaded {
+		return nil
+	}
+	needOpenConnect := false
+	needVPNAuth := false
+	needVPNSlice := false
+	needSingBox := false
+	needXray := false
+	stackServers := map[string]bool{}
+	for _, selector := range cfg.Stack {
+		srv, _, _ := strings.Cut(strings.TrimSpace(selector), "/")
+		if srv != "" {
+			stackServers[srv] = true
+		}
+	}
+	inspectServer := func(srv config.ServerConfig) {
+		if isOpenConnectServerCLI(srv) {
+			needOpenConnect = true
+			authMode := ""
+			mode := ""
+			if srv.OpenConnect != nil {
+				authMode = strings.ToLower(strings.TrimSpace(srv.OpenConnect.AuthMode))
+				mode = strings.ToLower(strings.TrimSpace(srv.OpenConnect.Mode))
+			}
+			if authMode == "" || authMode == openconnect.AuthModeAggregate {
+				needVPNAuth = true
+			}
+			if mode == "" || mode == openconnect.ConnectModeSplitInclude {
+				needVPNSlice = true
+			}
+			return
+		}
+		needSingBox = true
+		if srv.Engine != nil && strings.EqualFold(strings.TrimSpace(srv.Engine.Type), config.EngineXray) {
+			needXray = true
+		}
+	}
+	if len(cfg.Servers) == 0 {
+		needSingBox = true
+	} else {
+		for _, srv := range cfg.Servers {
+			inspectServer(srv)
+		}
+	}
+	check := func(name string, required, requireLocalCopy bool) diag.ToolHealth {
+		insp := openconnect.InspectTool(name, requireLocalCopy)
+		th := diag.ToolHealth{
+			Name:          name,
+			Required:      required,
+			Path:          insp.Path,
+			ResolvedPath:  insp.ResolvedPath,
+			SymlinkTarget: insp.SymlinkTarget,
+			SelfContained: insp.SelfContained,
+		}
+		if !insp.Found {
+			if required {
+				th.Status = "fail"
+			} else {
+				th.Status = "warn"
+			}
+			th.Detail = insp.Error
+			return th
+		}
+		if !insp.SelfContained {
+			th.Status = "warn"
+			th.Detail = fmt.Sprintf("symlink points outside install dir (-> %s); reinstall standalone copy via ./scripts/setup.sh", insp.SymlinkTarget)
+			return th
+		}
+		th.Status = "ok"
+		th.Detail = insp.ResolvedPath
+		return th
+	}
+	var out []diag.ToolHealth
+	if needOpenConnect {
+		out = append(out, check("openconnect", true, false))
+	}
+	if needVPNAuth {
+		out = append(out, check("vpn-auth", true, true))
+	}
+	if needVPNSlice {
+		out = append(out, check("vpn-slice", true, false))
+	}
+	if needSingBox {
+		sb := check("sing-box", true, false)
+		if sb.Status == "fail" {
+			pinned := "/Library/PrivilegedHelperTools/works.relux.vpn-core/bin/sing-box"
+			if info, err := os.Stat(pinned); err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0 {
+				sb.Status = "ok"
+				sb.Path = pinned
+				sb.ResolvedPath = pinned
+				sb.SelfContained = true
+				sb.Detail = pinned
+			}
+		}
+		out = append(out, sb)
+	}
+	if needXray {
+		xrayRequired := false
+		for name, srv := range cfg.Servers {
+			if stackServers[name] && srv.Engine != nil && strings.EqualFold(strings.TrimSpace(srv.Engine.Type), config.EngineXray) {
+				xrayRequired = true
+				break
+			}
+		}
+		out = append(out, check("xray", xrayRequired, false))
+	}
+	return out
 }
 
 func resolveDiagnosticSingBoxConfigPath(cfg config.ProjectConfig) string {

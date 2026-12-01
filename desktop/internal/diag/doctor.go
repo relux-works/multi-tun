@@ -86,6 +86,16 @@ type AuthHealth struct {
 	Status  string `json:"status"`
 	Detail  string `json:"detail"`
 }
+type ToolHealth struct {
+	Name          string `json:"name"`
+	Required      bool   `json:"required"`
+	Status        string `json:"status"`
+	Path          string `json:"path,omitempty"`
+	ResolvedPath  string `json:"resolved_path,omitempty"`
+	SymlinkTarget string `json:"symlink_target,omitempty"`
+	SelfContained bool   `json:"self_contained"`
+	Detail        string `json:"detail"`
+}
 type DoctorCheck struct {
 	Name   string `json:"name"`
 	Status string `json:"status"`
@@ -102,6 +112,7 @@ type DoctorReport struct {
 	Sessions    []SessionHealth    `json:"sessions"`
 	DNS         DNSSummary         `json:"dns"`
 	Auth        []AuthHealth       `json:"auth"`
+	Tools       []ToolHealth       `json:"tools,omitempty"`
 	Coexistence *CoexistenceHealth `json:"coexistence,omitempty"`
 	Checks      []DoctorCheck      `json:"checks"`
 }
@@ -137,6 +148,7 @@ type Deps struct {
 	Interfaces    func(context.Context) ([]TUNInterfaceInfo, error)
 	Guard         func(context.Context) GuardHealth
 	Sessions      func(context.Context) ([]SessionHealth, error)
+	Tools         func(context.Context) []ToolHealth
 	ScutilDNS     func(context.Context) (string, error)
 	ResolverFiles func(context.Context) ([]string, error)
 	Coexistence   func(context.Context) CoexistenceHealth
@@ -317,6 +329,20 @@ func collect(ctx context.Context, d Deps, includeCoexistence bool) (DoctorReport
 		}
 		check("auth "+a.Server, status, a.Detail)
 	}
+	if d.Tools != nil {
+		r.Tools = d.Tools(ctx)
+		for _, tool := range r.Tools {
+			status := tool.Status
+			if status != "ok" && status != "warn" && status != "fail" {
+				if tool.Required {
+					status = "fail"
+				} else {
+					status = "warn"
+				}
+			}
+			check("tool "+tool.Name, status, tool.Detail)
+		}
+	}
 	if includeCoexistence && d.Coexistence != nil {
 		coex := d.Coexistence(ctx)
 		if coex.Available {
@@ -370,6 +396,9 @@ func FormatDoctorText(r DoctorReport) string {
 	fmt.Fprintf(&b, "DNS: primary=%s supplemental=%d scoped=%d resolver files=%s\n", clean(strings.Join(r.DNS.PrimaryNameservers, ", "), 256), len(r.DNS.SupplementalResolvers), len(r.DNS.ScopedResolvers), clean(strings.Join(r.DNS.EtcResolverFiles, ", "), 512))
 	for _, a := range r.Auth {
 		fmt.Fprintf(&b, "Auth %s: mode=%s storage=%s status=%s %s\n", clean(a.Server, 80), clean(a.Mode, 40), clean(a.Storage, 40), clean(a.Status, 20), clean(a.Detail, 256))
+	}
+	for _, tool := range r.Tools {
+		fmt.Fprintf(&b, "Tool %s: status=%s self_contained=%t path=%s %s\n", clean(tool.Name, 64), clean(tool.Status, 16), tool.SelfContained, clean(tool.Path, 256), clean(tool.Detail, 256))
 	}
 	if s := FormatCoexistenceText(r.Coexistence); s != "" {
 		b.WriteString(s)

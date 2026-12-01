@@ -287,3 +287,35 @@ func TestSingBoxDestinationPredicatesAreAlternatives(t *testing.T) {
 		}
 	}
 }
+
+func TestDoctorToolsHealthClassification(t *testing.T) {
+	// 1. Standalone healthy tool keeps doctor healthy.
+	d := healthyDeps()
+	d.Tools = func(context.Context) []ToolHealth {
+		return []ToolHealth{{Name: "vpn-auth", Required: true, Status: "ok", Path: "/Users/example/.local/bin/vpn-auth", SelfContained: true, Detail: "/Users/example/.local/bin/vpn-auth"}}
+	}
+	r := Doctor(context.Background(), d)
+	if !r.Healthy || len(r.Tools) != 1 || !strings.Contains(FormatDoctorText(r), "Tool vpn-auth: status=ok self_contained=true") {
+		t.Fatalf("healthy tool doctor = %+v", r)
+	}
+
+	// 2. Repo-pointing symlink emits warn without marking healthy=false.
+	d = healthyDeps()
+	d.Tools = func(context.Context) []ToolHealth {
+		return []ToolHealth{{Name: "vpn-auth", Required: true, Status: "warn", Path: "/Users/example/.local/bin/vpn-auth", SymlinkTarget: "/Users/example/src/wave-tun/vpn-auth", SelfContained: false, Detail: "symlink points outside install dir"}}
+	}
+	r = Doctor(context.Background(), d)
+	if !r.Healthy || r.Tools[0].SelfContained {
+		t.Fatalf("warn tool doctor = %+v", r)
+	}
+
+	// 3. Broken symlink / missing required tool marks doctor unhealthy.
+	d = healthyDeps()
+	d.Tools = func(context.Context) []ToolHealth {
+		return []ToolHealth{{Name: "vpn-auth", Required: true, Status: "fail", SelfContained: false, Detail: "vpn-auth not found: broken symlink"}}
+	}
+	r = Doctor(context.Background(), d)
+	if r.Healthy || r.Verdict != "unhealthy" {
+		t.Fatalf("failed tool doctor should be unhealthy: %+v", r)
+	}
+}

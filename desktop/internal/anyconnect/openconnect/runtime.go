@@ -246,9 +246,9 @@ type nativeCSDConfig struct {
 }
 
 func Connect(options ConnectOptions) (ConnectResult, error) {
-	ocPath, err := execLookPathOpenConnect("openconnect")
+	ocPath, err := ResolveToolBinary("openconnect")
 	if err != nil {
-		return ConnectResult{}, fmt.Errorf("openconnect not found in PATH")
+		return ConnectResult{}, fmt.Errorf("openconnect not found in PATH: %w", err)
 	}
 
 	cacheDir := ResolveCacheDir(options.CacheDir)
@@ -607,9 +607,9 @@ func resolveScript(mode string, includeRoutes []string, vpnDomains []string) (st
 		}
 		return script, nil
 	case ConnectModeSplitInclude:
-		vpnSlicePath, err := execLookPathOpenConnect("vpn-slice")
+		vpnSlicePath, err := ResolveToolBinary("vpn-slice")
 		if err != nil {
-			return "", fmt.Errorf("vpn-slice not found in PATH")
+			return "", fmt.Errorf("vpn-slice not found in PATH: %w", err)
 		}
 		args := []string{vpnSlicePath}
 		if len(vpnDomains) > 0 {
@@ -1669,6 +1669,10 @@ type samlAuthState struct {
 
 func authenticateWithSAML(server string, options ConnectOptions, ocPath string, logWriter io.Writer, progressWriter io.Writer) (*authResult, error) {
 	writeLogf(logWriter, "auth_backend: aggregate-auth + vpn-auth + native-csd")
+	if _, err := ResolveVPNAuthBinary(); err != nil {
+		writeLogf(logWriter, "preflight_error: %v", err)
+		return nil, err
+	}
 	writeProgressf(progressWriter, "auth_stage: fetching_saml_config")
 
 	clientMimicry := cloneClientMimicry(options.ClientMimicry)
@@ -2298,9 +2302,9 @@ func parseSAMLAuthStateFromResponse(response string, requestURL string, groupAcc
 }
 
 func authenticateWithVPNAuthURL(loginURL string, creds Credentials, presetCookiesJSON string, logWriter io.Writer, progressWriter io.Writer) (*vpnAuthResult, error) {
-	vpnAuthPath, err := execLookPathOpenConnect("vpn-auth")
+	vpnAuthPath, err := ResolveVPNAuthBinary()
 	if err != nil {
-		return nil, fmt.Errorf("vpn-auth not found: %w", err)
+		return nil, err
 	}
 
 	cmdArgs := []string{"--url", loginURL}
@@ -3382,7 +3386,7 @@ func prepareOpenConnectAuthHelpers(ocPath string, server string, options Connect
 		}
 		spec.Args = append(spec.Args, "--external-browser", browserWrapperPath)
 
-		vpnAuthPath, vpnAuthErr := execLookPathOpenConnect("vpn-auth")
+		vpnAuthPath, vpnAuthErr := ResolveVPNAuthBinary()
 		pythonPath, pythonErr := execLookPathOpenConnect("python3")
 		curlPath, curlErr := execLookPathOpenConnect("curl")
 		if vpnAuthErr == nil && pythonErr == nil && curlErr == nil {
