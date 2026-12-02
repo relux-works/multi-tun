@@ -1,0 +1,273 @@
+{
+  "schema": "axiloom-spec-graph/v2",
+  "project_id": "proj_cekgqm644n6agzx4q63hyyd5tu",
+  "project_slug": "wave-tun",
+  "project_name": "WaveTun",
+  "board_seq": 472,
+  "stats": {
+    "total_nodes": 15,
+    "by_type": {
+      "axiom": 1,
+      "conformance": 7,
+      "spec": 7
+    },
+    "by_state": {
+      "accepted": 15
+    },
+    "support_edges": 14
+  },
+  "nodes": [
+    {
+      "key": "AXIOM-001",
+      "entity_id": "ent_5hzaelmi6em6f3d4oizydzq2xa",
+      "type": "axiom",
+      "title": "AXIOM-001: WaveTun Safety, Ownership, and Empirical Evidence",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 3,
+      "rev_id": "rev_oxgpxcmnh4agwpvjo3dqrqhadi",
+      "depth": 0,
+      "file": "specs/AXIOM-001.md"
+    },
+    {
+      "key": "SPEC-001",
+      "entity_id": "ent_hvqtilv5yqufh2aip5ikgfjalm",
+      "type": "spec",
+      "title": "SPEC-001: TLS Stream Diagnosis and TUN Stack Contract",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 2,
+      "rev_id": "rev_fuegm2slqfmwijukkolrl7qlpu",
+      "depth": 1,
+      "file": "specs/SPEC-001.md"
+    },
+    {
+      "key": "SPEC-002",
+      "entity_id": "ent_fn7vfrhg3crwvqstihjcsskcrm",
+      "type": "spec",
+      "title": "SPEC-002: Privileged Helper Lifecycle, Process Ownership, and Runtime Adoption",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 2,
+      "rev_id": "rev_rqqwigzcaygswl7wlvr3e3ai5m",
+      "depth": 1,
+      "file": "specs/SPEC-002.md"
+    },
+    {
+      "key": "SPEC-003",
+      "entity_id": "ent_dq6nzmvyb4ro7477jr4o724z5i",
+      "type": "spec",
+      "title": "SPEC-003: Composed Split-Horizon Routing, Loop-Free DNS, PAC, and SSH Transport Boundaries",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 2,
+      "rev_id": "rev_yw5nmlcqnl5tth4wvxglo2p3yy",
+      "depth": 1,
+      "file": "specs/SPEC-003.md"
+    },
+    {
+      "key": "SPEC-004",
+      "entity_id": "ent_3qi673u5bfm424frka3u6pkxxm",
+      "type": "spec",
+      "title": "SPEC-004: Workspace Custody, Clean-Room Recovery, and Knowledge Governance",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 2,
+      "rev_id": "rev_dldgnqnnx4gygptblvk5nt57qu",
+      "depth": 1,
+      "file": "specs/SPEC-004.md"
+    },
+    {
+      "key": "SPEC-005",
+      "entity_id": "ent_oo6ohs5l4t2yndgqpgnxymelvq",
+      "type": "spec",
+      "title": "SPEC-005: Amnezia Protocol Ingestion, Credential Store Custody, Country Aliasing, and WaveTun CLI Compatibility",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 5,
+      "rev_id": "rev_6k2v2jjf73ekag2cxqua5nn73u",
+      "depth": 1,
+      "file": "specs/SPEC-005.md"
+    },
+    {
+      "key": "SPEC-006",
+      "entity_id": "ent_5x2hyf4expch55squ4qfbbakty",
+      "type": "spec",
+      "title": "SPEC-006: Unified WaveTun Stack Coordinator, Thin Primitive Helper, Provider Plugins, and Diagnostics (doctor/trace)",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 3,
+      "rev_id": "rev_z4bmgrbumfdklmtzqtvwc5x3im",
+      "depth": 1,
+      "file": "specs/SPEC-006.md"
+    },
+    {
+      "key": "SPEC-007",
+      "entity_id": "ent_jxdodygi55on6g3s2kder3i6se",
+      "type": "spec",
+      "title": "SPEC-007: Algebraic Composite Predicate DSL, Single-Source-of-Truth Config, and Agent-Facing Configurator Surface",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 3,
+      "rev_id": "rev_bprznqyl4upenhfn257sd7bifm",
+      "depth": 2,
+      "file": "specs/SPEC-007.md"
+    },
+    {
+      "key": "CONF-001",
+      "entity_id": "ent_cw2bqyop653iyw2qkohbhlvj2y",
+      "type": "conformance",
+      "title": "CONF-001: TUN Stack Enum, MTU Bounds, and Byte-Verified TLS Stream Pattern Conformance Suite",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 1,
+      "rev_id": "rev_lng6gozyflbb32m3rhjyo2s4sm",
+      "depth": 2,
+      "file": "specs/CONF-001.md"
+    },
+    {
+      "key": "CONF-002",
+      "entity_id": "ent_r4nhz4txbabllvof5hftu3dtv4",
+      "type": "conformance",
+      "title": "CONF-002: Privileged vpn-core RPC Auth, Digest Framing, Quarantine, Maintenance Lease, and Process Identity Conformance Suite",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 1,
+      "rev_id": "rev_rdeagciu62teyvetxww6xn3y4e",
+      "depth": 2,
+      "file": "specs/CONF-002.md"
+    },
+    {
+      "key": "CONF-003",
+      "entity_id": "ent_4xsqq22ltwosxorzmm74zebjyu",
+      "type": "conformance",
+      "title": "CONF-003: Composed Split-Horizon DNS, Loop-Free Direct Resolver, PAC Rewrite, and SSH Transport Conformance Suite",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 1,
+      "rev_id": "rev_mm324o743hsbustudgtbtiyv2i",
+      "depth": 2,
+      "file": "specs/CONF-003.md"
+    },
+    {
+      "key": "CONF-004",
+      "entity_id": "ent_p6fzrbnk6cttryrpvakjiexsum",
+      "type": "conformance",
+      "title": "CONF-004: Standalone Atomic Setup Install, Linkage Recovery, and Skill Zero-Disclosure Conformance Suite",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 1,
+      "rev_id": "rev_hsnrxl7kmh3qubbf4yeilmq7va",
+      "depth": 2,
+      "file": "specs/CONF-004.md"
+    },
+    {
+      "key": "CONF-005",
+      "entity_id": "ent_u3uypm24mrbdqzm5ebqadicgq4",
+      "type": "conformance",
+      "title": "CONF-005: Amnezia Protocol Decoder, Gateway API v2 Envelope, SecretStore Custody, and Userspace AWG Proxy Conformance Suite",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 1,
+      "rev_id": "rev_v2h63ltmik3xtyjxpdtkjq5eie",
+      "depth": 2,
+      "file": "specs/CONF-005.md"
+    },
+    {
+      "key": "CONF-006",
+      "entity_id": "ent_hmcnlsffp4hxpg7t62iotc5yp4",
+      "type": "conformance",
+      "title": "CONF-006: Unified Stack Coordinator, Sibling-Safe Auto-Reconnect, Tool Preflight, and Doctor/Trace Diagnostics Conformance Suite",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 1,
+      "rev_id": "rev_somsmivu5zk7qcw3cttysxs7tm",
+      "depth": 2,
+      "file": "specs/CONF-006.md"
+    },
+    {
+      "key": "CONF-007",
+      "entity_id": "ent_5yy5kge35izqay55jjnuypwqe4",
+      "type": "conformance",
+      "title": "CONF-007: Algebraic Predicate DSL Parser, Sing-Box Logical Compiler, Acyclic Catalog, and Configurator Surface Conformance Suite",
+      "state": "accepted",
+      "support_state": "supported",
+      "rev_no": 1,
+      "rev_id": "rev_7svpklijh5ehvz3jna3kmvgc7y",
+      "depth": 3,
+      "file": "specs/CONF-007.md"
+    }
+  ],
+  "edges": [
+    {
+      "source": "AXIOM-001",
+      "target": "SPEC-001",
+      "kind": "supports"
+    },
+    {
+      "source": "AXIOM-001",
+      "target": "SPEC-002",
+      "kind": "supports"
+    },
+    {
+      "source": "AXIOM-001",
+      "target": "SPEC-003",
+      "kind": "supports"
+    },
+    {
+      "source": "AXIOM-001",
+      "target": "SPEC-004",
+      "kind": "supports"
+    },
+    {
+      "source": "AXIOM-001",
+      "target": "SPEC-005",
+      "kind": "supports"
+    },
+    {
+      "source": "AXIOM-001",
+      "target": "SPEC-006",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-001",
+      "target": "CONF-001",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-002",
+      "target": "CONF-002",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-003",
+      "target": "CONF-003",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-004",
+      "target": "CONF-004",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-005",
+      "target": "CONF-005",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-006",
+      "target": "CONF-006",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-006",
+      "target": "SPEC-007",
+      "kind": "supports"
+    },
+    {
+      "source": "SPEC-007",
+      "target": "CONF-007",
+      "kind": "supports"
+    }
+  ]
+}
