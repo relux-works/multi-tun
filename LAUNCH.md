@@ -1,64 +1,32 @@
-# `WaveTun` (`wave-tun`) — Archon & Sanctuary Launch Specification
+# `WaveTun` (`wave-tun`) — Haligward & Sanctuary Launch Runbook
 
 - **Repository:** `https://github.com/relux-works/wave-tun` (`git@github.com:relux-works/wave-tun.git`)
 - **Axiloom Project:** `WaveTun` (`wave-tun`, `proj_cekgqm644n6agzx4q63hyyd5tu`)
-- **Required Archon Profile:** `tech-lead` (from `https://github.com/relux-works/agentic-profiles`)
-- **Supervisor:** `archon-sanctuary` (`/Users/alexis/.local/bin/archon-sanctuary`)
-- **Environment Manager:** `archon` (`/Users/alexis/.local/bin/archon`)
+- **Required Haligward Profile:** `tech-lead` (`ap-role-tech-lead`)
+- **Supervisor:** `haligward-sanctuary` (`~/.local/bin/haligward-sanctuary`)
+- **Environment Manager:** `haligward` (`~/.local/bin/haligward`)
 
 ## CRITICAL Tunnel Testing Safety (`work-mac` ONLY)
-- **NEVER start, stop, or test VPN/TUN tunnels on this primary Mac (`m1max`)!**
+- **NEVER start, stop, or test VPN/TUN tunnels on the primary Mac (`m1max`)!**
 - All live tunnel tests MUST run over SSH on **`work-mac` (`ssh work-mac`)**.
-- **BEFORE touching any tunnel on `work-mac`**, terminate all running Claude and Codex sessions on `work-mac` first!
+- **BEFORE touching any tunnel on `work-mac`**, verify zero conflicting active agent sessions on `work-mac`.
 
-## 1. How to Launch a Supervised Lead or Worker Session (Codex or Claude)
+## 1. Launch a Supervised Lead or Worker Session
 
-Never launch raw `codex` or `claude` without its resolved Archon environment and `archon-sanctuary` supervision.
+Query locally enabled harnesses and current-generation models via `haligward runtime guide`, then launch under `haligward-sanctuary` (`--detach`, inheriting `HALIGWARD_SESSION_EXECUTION` for repeatable supervisor `WakeHooks`):
 
-### Step A — Verify / Sync Profile Environment
 ```bash
-/Users/alexis/.local/bin/archon profile sync tech-lead
-```
-Resolved managed homes:
-- **Codex (`codex_cli`):** `CODEX_HOME=/Users/alexis/.curator/environments/tech-lead/codex_cli`
-- **Claude (`claude_code`):** `CLAUDE_CONFIG_DIR=/Users/alexis/.curator/environments/tech-lead/claude_code`
+# 1. Sync managed profile environment
+haligward profile sync tech-lead
 
-### Step B — Start Session Under `archon-sanctuary` with `GoalChain` & `WakeHook`
-```bash
-EXEC_ID="wave-tun-lead"
-SHOME="/Users/alexis/.curator/session-host"
-mkdir -m 0700 -p "$SHOME/sessions/$EXEC_ID"
+# 2. Check active session contract & GoalChain
+haligward-sanctuary guide
+haligward-sanctuary goal status
 
-cat > "$SHOME/sessions/$EXEC_ID/plan.json" << 'PLAN'
-{
-  "binary": "/opt/homebrew/bin/codex",
-  "args": ["exec", "--dangerously-bypass-approvals-and-sandbox", "<YOUR_TASK_PROMPT>"],
-  "cwd": "/Users/alexis/src/wave-tun",
-  "env": [
-    "CODEX_HOME=/Users/alexis/.curator/environments/tech-lead/codex_cli",
-    "ARCHON_PROFILE=tech-lead",
-    "PATH=/Users/alexis/.local/bin:/Users/alexis/src/relux-works/axiloom-client/bin:/Users/alexis/src/relux-works/axiloom-configurator-client/bin:/opt/homebrew/bin:/usr/bin:/bin"
-  ]
-}
-PLAN
-
-/Users/alexis/.local/bin/archon-sanctuary start \
-  --home "$SHOME" --execution "$EXEC_ID" --adapter json-fixture --input-state idle \
-  --vendor openai --model gpt-5-codex --reasoning high \
-  --workspace "/Users/alexis/src/wave-tun" --plan "$SHOME/sessions/$EXEC_ID/plan.json" &
-
-# Attach WakeHook (wakes supervisor only when session + all spawned subagents are quiescent)
-/Users/alexis/.local/bin/archon-sanctuary hooks add \
-  --home "$SHOME" --execution "$EXEC_ID" --id "wake-supervisor" \
-  --on "quiescent,goal_step,goal_completed,goal_stalled" \
-  --notify-execution "cto"
-
-# Attach Quiescence-Aware GoalChain (will NOT nudge while spawned subagents are running)
-/Users/alexis/.local/bin/archon-sanctuary goal set \
-  --home "$SHOME" --execution "$EXEC_ID" --grace-ms 1500 \
-  --step "Step 1: Orient via axiloom guide --with-status and execute task" \
-  --step "Step 2: Verify axiloom validate --strict (0/0)::axiloom validate --strict"
+# 3. Validate board & sync published specs
+make validate
+make spec-sync
 ```
 
 ## 2. Profile Governance Rule
-- **Do NOT create ad-hoc or duplicate profiles.** If a worker requires a new capability or profile change, request it from the CTO (`cto`) so `relux-works/agentic-profiles` remains a single clean taxonomy.
+- **Do NOT create ad-hoc or duplicate profiles.** Request capability or profile updates through `cto` so reusable profiles stay centralized and portable.
