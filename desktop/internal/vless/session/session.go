@@ -23,18 +23,20 @@ import (
 )
 
 const (
-	sessionTimestampFormat = "20060102T150405Z"
-	logFilePrefix          = "sing-box-session-"
-	metadataFilePrefix     = "session-"
-	runtimeFileName        = "current-session.json"
-	startupResolveTimeout  = 8 * time.Second
-	startupResolveInterval = 300 * time.Millisecond
-	resolveProbeTimeout    = 1500 * time.Millisecond
-	resolveProbeSuccesses  = 2
-	logLevelDebug          = "debug"
-	logLevelInfo           = "info"
-	logLevelWarn           = "warn"
-	logLevelError          = "error"
+	sessionTimestampFormat     = "20060102T150405Z"
+	logFilePrefix              = "sing-box-session-"
+	metadataFilePrefix         = "session-"
+	runtimeFileName            = "current-session.json"
+	startupResolveTimeout      = 8 * time.Second
+	startupProxyResolveTimeout = 12 * time.Second
+	startupResolveInterval     = 300 * time.Millisecond
+	resolveProbeTimeout        = 1500 * time.Millisecond
+	resolveProxyProbeTimeout   = 3 * time.Second
+	resolveProbeSuccesses      = 2
+	logLevelDebug              = "debug"
+	logLevelInfo               = "info"
+	logLevelWarn               = "warn"
+	logLevelError              = "error"
 )
 
 var (
@@ -89,6 +91,7 @@ var (
 	startupScutilDNSDump = func() ([]byte, error) {
 		return execCommand(scutilPath, "--dns").CombinedOutput()
 	}
+	startupProxyProbe = ProbeSOCKS5TCP
 )
 
 type StartOptions struct {
@@ -100,6 +103,9 @@ type StartOptions struct {
 	OverlayDNSActive      bool
 	OverlayDNSDomains     []string
 	SystemDNSServers      []string
+	ReadinessHosts        []string
+	ProxyProbeAddr        string
+	ProxyProbeTarget      string
 	FlushWebKitNetworking bool
 	PrivilegedLaunch      config.PrivilegedLaunchConfig
 	Sidecars              []SidecarOptions
@@ -361,7 +367,11 @@ func Start(cacheDir, configPath string, profile model.Profile, options StartOpti
 		_ = ClearCurrent(cacheDir)
 		return failedStart(session, stopErr, fmt.Errorf("configure system DNS: %w", err))
 	}
-	if err := waitForStartupDNSReadiness(session, options, startupResolveTimeout, startupResolveInterval); err != nil {
+	readinessTimeout := startupResolveTimeout
+	if hasStartupProxyProbe(options) && readinessTimeout < startupProxyResolveTimeout {
+		readinessTimeout = startupProxyResolveTimeout
+	}
+	if err := waitForStartupDNSReadiness(session, options, readinessTimeout, startupResolveInterval); err != nil {
 		stopErr := stopStartedSession(session)
 		_ = ClearCurrent(cacheDir)
 		return failedStart(session, stopErr, err)
@@ -1446,12 +1456,17 @@ func waitForStartupDNSReadiness(current CurrentSession, options StartOptions, ti
 		return nil
 	}
 
-	hosts := startupReadinessHosts()
+	hosts := effectiveReadinessHosts(options)
 	deadline := time.Now().Add(timeout)
 	consecutiveSuccesses := 0
 	lastIssue := "pending"
 	lastLoggedIssue := ""
-	appendSessionLog(current, logLevelInfo, "startup_readiness_begin hosts=%s timeout=%s method=%s\n", strings.Join(hosts, ","), timeout, current.DNSHandoffMode)
+	if hasStartupProxyProbe(options) {
+		appendSessionLog(current, logLevelInfo, "startup_readiness_begin hosts=%s proxy_probe=%s->%s timeout=%s method=%s\n",
+			strings.Join(hosts, ","), strings.TrimSpace(options.ProxyProbeAddr), strings.TrimSpace(options.ProxyProbeTarget), timeout, current.DNSHandoffMode)
+	} else {
+		appendSessionLog(current, logLevelInfo, "startup_readiness_begin hosts=%s timeout=%s method=%s\n", strings.Join(hosts, ","), timeout, current.DNSHandoffMode)
+	}
 
 	for {
 		alive, pid, err := startupSessionAlive(current)
@@ -1465,7 +1480,7 @@ func waitForStartupDNSReadiness(current CurrentSession, options StartOptions, ti
 			return fmt.Errorf("sing-box exited during startup readiness; inspect %s", current.LogPath)
 		}
 
-		ready, issue := startupDNSReady(current, hosts)
+		ready, issue := startupDNSReady(current, options, hosts)
 		if ready {
 			consecutiveSuccesses++
 			if consecutiveSuccesses >= resolveProbeSuccesses {
@@ -1489,14 +1504,40 @@ func waitForStartupDNSReadiness(current CurrentSession, options StartOptions, ti
 	}
 }
 
+func hasStartupProxyProbe(options StartOptions) bool {
+	return strings.TrimSpace(options.ProxyProbeAddr) != "" && strings.TrimSpace(options.ProxyProbeTarget) != ""
+}
+
+func effectiveReadinessHosts(options StartOptions) []string {
+	if len(options.ReadinessHosts) > 0 {
+		seen := make(map[string]struct{}, len(options.ReadinessHosts))
+		out := make([]string, 0, len(options.ReadinessHosts))
+		for _, h := range options.ReadinessHosts {
+			h = strings.TrimSpace(h)
+			if h == "" {
+				continue
+			}
+			if _, dup := seen[h]; dup {
+				continue
+			}
+			seen[h] = struct{}{}
+			out = append(out, h)
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return startupReadinessHosts()
+}
+
 func shouldWaitStartupDNSReadiness(current CurrentSession, options StartOptions) bool {
 	return runtime.GOOS == "darwin" &&
 		current.Mode == config.RenderModeTun &&
-		(options.OverlayDNSActive || len(current.DNSHandoffServers) > 0) &&
-		len(startupReadinessHosts()) > 0
+		(options.OverlayDNSActive || len(current.DNSHandoffServers) > 0 || hasStartupProxyProbe(options)) &&
+		(len(effectiveReadinessHosts(options)) > 0 || hasStartupProxyProbe(options))
 }
 
-func startupDNSReady(current CurrentSession, hosts []string) (bool, string) {
+func startupDNSReady(current CurrentSession, options StartOptions, hosts []string) (bool, string) {
 	if current.DNSHandoffMode == dnsHandoffModeScutil {
 		raw, err := startupScutilDNSDump()
 		if err != nil {
@@ -1504,6 +1545,17 @@ func startupDNSReady(current CurrentSession, hosts []string) (bool, string) {
 		}
 		if !scutilDNSHandoffVisible(string(raw), current) {
 			return false, fmt.Sprintf("scutil handoff not visible for %s", current.DNSHandoffInterface)
+		}
+	}
+
+	if hasStartupProxyProbe(options) && startupProxyProbe != nil {
+		proxyAddr := strings.TrimSpace(options.ProxyProbeAddr)
+		targetAddr := strings.TrimSpace(options.ProxyProbeTarget)
+		ctx, cancel := context.WithTimeout(context.Background(), resolveProxyProbeTimeout)
+		err := startupProxyProbe(ctx, proxyAddr, targetAddr)
+		cancel()
+		if err != nil {
+			return false, fmt.Sprintf("proxy %s->%s: %v", proxyAddr, targetAddr, err)
 		}
 	}
 

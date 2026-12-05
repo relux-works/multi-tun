@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -931,4 +933,210 @@ func TestStartAndStopSidecarReapsInSameProcess(t *testing.T) {
 	if err != nil || alive {
 		t.Fatalf("expected sidecar stopped and reaped, alive=%t err=%v", alive, err)
 	}
+}
+
+func startMockSOCKS5(t *testing.T, replyCode byte) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() error = %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				var hdr [2]byte
+				if _, err := io.ReadFull(conn, hdr[:]); err != nil || hdr[0] != 5 {
+					return
+				}
+				methods := make([]byte, int(hdr[1]))
+				if _, err := io.ReadFull(conn, methods); err != nil {
+					return
+				}
+				if _, err := conn.Write([]byte{5, 0}); err != nil {
+					return
+				}
+				var req [4]byte
+				if _, err := io.ReadFull(conn, req[:]); err != nil || req[0] != 5 || req[1] != 1 {
+					return
+				}
+				var drain int
+				switch req[3] {
+				case 1:
+					drain = 4 + 2
+				case 4:
+					drain = 16 + 2
+				case 3:
+					var n [1]byte
+					if _, err := io.ReadFull(conn, n[:]); err != nil {
+						return
+					}
+					drain = int(n[0]) + 2
+				default:
+					return
+				}
+				if _, err := io.CopyN(io.Discard, conn, int64(drain)); err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{5, replyCode, 0, 1, 0, 0, 0, 0, 0, 0})
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func TestProbeSOCKS5TCP(t *testing.T) {
+	okAddr := startMockSOCKS5(t, 0)
+	if err := ProbeSOCKS5TCP(context.Background(), okAddr, "8.8.4.4:53"); err != nil {
+		t.Fatalf("ProbeSOCKS5TCP(code=0) error = %v", err)
+	}
+	if err := ProbeSOCKS5TCP(context.Background(), okAddr, "dns.example.invalid:53"); err != nil {
+		t.Fatalf("ProbeSOCKS5TCP(domain, code=0) error = %v", err)
+	}
+
+	refusedAddr := startMockSOCKS5(t, 5)
+	if err := ProbeSOCKS5TCP(context.Background(), refusedAddr, "8.8.4.4:53"); err == nil || !strings.Contains(err.Error(), "code=5") {
+		t.Fatalf("ProbeSOCKS5TCP(code=5) = %v, want refused code=5", err)
+	}
+
+	// Negative RFC 1928 test: nonzero RSV byte must be rejected.
+	badRSVLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = badRSVLn.Close() })
+	go func() {
+		c, aerr := badRSVLn.Accept()
+		if aerr != nil {
+			return
+		}
+		defer c.Close()
+		var b [32]byte
+		_, _ = c.Read(b[:3])
+		_, _ = c.Write([]byte{5, 0})
+		_, _ = c.Read(b[:10])
+		// VER=5, REP=0, RSV=1 (forbidden!), ATYP=1, 0.0.0.0:0
+		_, _ = c.Write([]byte{5, 0, 1, 1, 0, 0, 0, 0, 0, 0})
+	}()
+	if err := ProbeSOCKS5TCP(context.Background(), badRSVLn.Addr().String(), "8.8.4.4:53"); err == nil || !strings.Contains(err.Error(), "rsv=1") {
+		t.Fatalf("ProbeSOCKS5TCP(nonzero RSV) = %v, want invalid reply header", err)
+	}
+
+	// Canceled context must abort immediately.
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	if err := ProbeSOCKS5TCP(cctx, okAddr, "8.8.4.4:53"); err == nil {
+		t.Fatal("ProbeSOCKS5TCP(canceled) = nil, want error")
+	}
+}
+
+func TestWaitForStartupDNSReadinessRequiresProxyPlane(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS-specific startup readiness")
+	}
+
+	prevAlive := startupSessionAlive
+	prevResolve := startupResolveHost
+	prevProxy := startupProxyProbe
+	t.Cleanup(func() {
+		startupSessionAlive = prevAlive
+		startupResolveHost = prevResolve
+		startupProxyProbe = prevProxy
+	})
+
+	startupSessionAlive = func(current CurrentSession) (bool, int, error) {
+		return true, 4242, nil
+	}
+
+	t.Run("fails_when_only_direct_hosts_resolve_and_proxy_host_fails", func(t *testing.T) {
+		startupProxyProbe = ProbeSOCKS5TCP
+		startupResolveHost = func(ctx context.Context, host string) ([]string, error) {
+			if host == "github.com" || host == "yandex.ru" {
+				return []string{"198.51.100.1"}, nil
+			}
+			return nil, context.DeadlineExceeded
+		}
+		current := CurrentSession{
+			ID:                "20261205T122813Z",
+			LogPath:           filepath.Join(t.TempDir(), "session.log"),
+			Mode:              config.RenderModeTun,
+			DNSHandoffMode:    "networksetup",
+			DNSHandoffServers: []string{"8.8.4.4"},
+		}
+		options := StartOptions{
+			Mode:           config.RenderModeTun,
+			ReadinessHosts: []string{"api.example.invalid"},
+		}
+		err := waitForStartupDNSReadiness(current, options, 25*time.Millisecond, 5*time.Millisecond)
+		if err == nil || !strings.Contains(err.Error(), "resolve api.example.invalid") {
+			t.Fatalf("expected failure on dead proxy-routed DNS host, got %v", err)
+		}
+	})
+
+	t.Run("fails_when_socks5_upstream_returns_refused_code_5", func(t *testing.T) {
+		refusedAddr := startMockSOCKS5(t, 5)
+		startupProxyProbe = ProbeSOCKS5TCP
+		startupResolveHost = func(ctx context.Context, host string) ([]string, error) {
+			return []string{"198.51.100.2"}, nil
+		}
+		current := CurrentSession{
+			ID:                "20261205T122814Z",
+			LogPath:           filepath.Join(t.TempDir(), "session.log"),
+			Mode:              config.RenderModeTun,
+			DNSHandoffMode:    "networksetup",
+			DNSHandoffServers: []string{"8.8.4.4"},
+		}
+		options := StartOptions{
+			Mode:             config.RenderModeTun,
+			ReadinessHosts:   []string{"api.example.invalid"},
+			ProxyProbeAddr:   refusedAddr,
+			ProxyProbeTarget: "8.8.4.4:53",
+		}
+		err := waitForStartupDNSReadiness(current, options, 40*time.Millisecond, 5*time.Millisecond)
+		if err == nil || !strings.Contains(err.Error(), "code=5") {
+			t.Fatalf("expected failure on SOCKS5 code=5 upstream refusal, got %v", err)
+		}
+	})
+
+	t.Run("succeeds_when_socks5_and_proxy_dns_pass", func(t *testing.T) {
+		okAddr := startMockSOCKS5(t, 0)
+		startupProxyProbe = ProbeSOCKS5TCP
+		startupResolveHost = func(ctx context.Context, host string) ([]string, error) {
+			if host != "api.example.invalid" {
+				t.Fatalf("unexpected readiness host %q", host)
+			}
+			return []string{"198.51.100.3"}, nil
+		}
+		logPath := filepath.Join(t.TempDir(), "session.log")
+		current := CurrentSession{
+			ID:                "20261205T122815Z",
+			LogPath:           logPath,
+			Mode:              config.RenderModeTun,
+			DNSHandoffMode:    "networksetup",
+			DNSHandoffServers: []string{"8.8.4.4"},
+		}
+		options := StartOptions{
+			Mode:             config.RenderModeTun,
+			ReadinessHosts:   []string{"api.example.invalid"},
+			ProxyProbeAddr:   okAddr,
+			ProxyProbeTarget: "8.8.4.4:53",
+		}
+		if err := waitForStartupDNSReadiness(current, options, 200*time.Millisecond, 5*time.Millisecond); err != nil {
+			t.Fatalf("waitForStartupDNSReadiness() error = %v", err)
+		}
+		body, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(body), "proxy_probe="+okAddr+"->8.8.4.4:53") ||
+			!strings.Contains(string(body), "startup_readiness_ok hosts=api.example.invalid checks=2") {
+			t.Fatalf("unexpected readiness log:\n%s", string(body))
+		}
+	})
 }

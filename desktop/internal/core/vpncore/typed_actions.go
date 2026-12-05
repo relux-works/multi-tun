@@ -412,6 +412,23 @@ func runTypedCommand(name string, args []string, stdin string) ([]byte, error) {
 	return output, err
 }
 
+func runTypedCommandSplit(name string, args []string, stdin string) ([]byte, []byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), typedCommandTimeoutVPNCore)
+	defer cancel()
+	cmd := execCommandContextVPNCore(ctx, name, args...)
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		return stdout.Bytes(), stderr.Bytes(), fmt.Errorf("timed out after %s", typedCommandTimeoutVPNCore)
+	}
+	return stdout.Bytes(), stderr.Bytes(), err
+}
+
 func (d *serviceDaemon) handleResolverCleanup() error {
 	entries, err := os.ReadDir(resolverDirVPNCore)
 	if errors.Is(err, os.ErrNotExist) {

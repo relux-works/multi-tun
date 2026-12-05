@@ -723,13 +723,52 @@ func (a *App) maybeStackStatus(path, server, profile string, args []string) (boo
 		}
 		status.Members = members
 	}
+	rec, wdAlive := readWatchdogProcessStatusFunc(cfg.CacheDir)
+	wdBySelector := map[string]stack.MemberMonitorStatus{}
+	wdByServer := map[string]stack.MemberMonitorStatus{}
+	if wdAlive && rec != nil {
+		if snap, snapErr := stack.ReadWatchdogSnapshot(watchdogStatePath(cfg.CacheDir)); snapErr == nil &&
+			snap.PID > 0 && snap.PID == rec.PID &&
+			!snap.UpdatedAt.IsZero() &&
+			(rec.StartedAt.IsZero() || !snap.UpdatedAt.Before(rec.StartedAt.Add(-time.Second))) &&
+			time.Since(snap.UpdatedAt) <= 5*time.Minute {
+			for _, wm := range snap.Members {
+				if key := strings.ToLower(strings.TrimSpace(wm.Selector)); key != "" {
+					wdBySelector[key] = wm
+				}
+				if key := strings.ToLower(strings.TrimSpace(wm.Server)); key != "" {
+					wdByServer[key] = wm
+				}
+			}
+		}
+	}
+	lookupWDHealth := func(m stack.MemberState) (stack.MemberMonitorStatus, bool) {
+		if wm, ok := wdBySelector[strings.ToLower(strings.TrimSpace(m.Spec.Selector))]; ok {
+			return wm, true
+		}
+		if wm, ok := wdByServer[strings.ToLower(strings.TrimSpace(m.Spec.Server))]; ok {
+			if wm.Profile == "" || strings.EqualFold(wm.Profile, m.Spec.Profile) {
+				return wm, true
+			}
+		}
+		return stack.MemberMonitorStatus{}, false
+	}
+
 	activeCount := 0
+	unhealthyCount := 0
 	for _, m := range status.Members {
 		if m.Active {
 			activeCount++
+			if wm, ok := lookupWDHealth(m); ok && !wm.Healthy {
+				unhealthyCount++
+			}
 		}
 	}
-	fmt.Fprintf(a.stdout, "stack: %s (%d active)\n", status.State, activeCount)
+	if unhealthyCount > 0 {
+		fmt.Fprintf(a.stdout, "stack: degraded (%d active, %d unhealthy)\n", activeCount, unhealthyCount)
+	} else {
+		fmt.Fprintf(a.stdout, "stack: %s (%d active)\n", status.State, activeCount)
+	}
 	for _, m := range status.Members {
 		if !m.Active && selected == "" {
 			continue
@@ -749,10 +788,18 @@ func (a *App) maybeStackStatus(path, server, profile string, args []string) (boo
 		if autoOn, _, _, aerr := cfg.AutoReconnectFor(stack.CanonicalMemberSelector(m.Spec)); aerr == nil && autoOn {
 			extra += "  auto_reconnect=on"
 		}
+		if m.Active {
+			if wm, ok := lookupWDHealth(m); ok && !wm.Healthy {
+				extra += "  health=degraded"
+				if reason := strings.TrimSpace(wm.LastReason); reason != "" {
+					extra += "  reason=" + reason
+				}
+			}
+		}
 		fmt.Fprintf(a.stdout, "  %s [%-7s] %-22s %-9s iface=%-8s pid=%-6d kind=%s%s\n",
 			bullet, m.Spec.Role, m.Spec.Selector, m.Status, iface, m.PID, m.Spec.Kind, extra)
 	}
-	if rec, alive := readWatchdogProcessStatus(cfg.CacheDir); alive && rec != nil {
+	if wdAlive && rec != nil {
 		fmt.Fprintf(a.stdout, "watchdog: running (pid=%d)\n", rec.PID)
 	}
 	return true, 0

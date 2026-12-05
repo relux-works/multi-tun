@@ -23,8 +23,24 @@ import (
 var failClosedStatePathVPNCore = "/Library/Application Support/works.relux.vpn-core/failclosed.json"
 
 // pfctlVPNCore runs /sbin/pfctl; tests replace it with a fake.
-var pfctlVPNCore = func(args []string, stdin string) ([]byte, error) {
-	return runTypedCommand("/sbin/pfctl", args, stdin)
+var pfctlVPNCore = execPFCTL
+
+// execPFCTL runs /sbin/pfctl separating stdout from stderr.
+// macOS pfctl writes unconditional ALTQ notices to stderr on every invocation;
+// keep stdout clean for structured inspection (-s info, -s rules, -T show) while
+// preserving combined output on errors and for -E where Token may appear on stderr.
+func execPFCTL(args []string, stdin string) ([]byte, error) {
+	stdout, stderr, err := runTypedCommandSplit("/sbin/pfctl", args, stdin)
+	if err != nil || (len(args) > 0 && args[0] == "-E") {
+		combined := make([]byte, 0, len(stdout)+len(stderr)+1)
+		combined = append(combined, stdout...)
+		if len(stdout) > 0 && len(stderr) > 0 && stdout[len(stdout)-1] != '\n' {
+			combined = append(combined, '\n')
+		}
+		combined = append(combined, stderr...)
+		return combined, err
+	}
+	return stdout, nil
 }
 
 // physicalInterfacesVPNCore lists every existing physical interface the block

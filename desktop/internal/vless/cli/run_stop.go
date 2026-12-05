@@ -433,6 +433,7 @@ func (a *App) runReconnect(args []string) int {
 	}
 
 	a.applyFailClosedBeforeStart(cfg)
+	proxyProbeAddr, proxyProbeTarget := startupProxyProbeSpec(cfg, prepared.engine)
 	startOpts := session.StartOptions{
 		Mode:                  cfg.NetworkMode(),
 		Engine:                prepared.engine,
@@ -442,6 +443,9 @@ func (a *App) runReconnect(args []string) int {
 		OverlayDNSActive:      prepared.renderOptions.OverlayDNS != nil,
 		OverlayDNSDomains:     overlayDNSDomains(prepared.renderOptions),
 		SystemDNSServers:      systemDNSServers(cfg),
+		ReadinessHosts:        startupReadinessHostsForConfig(cfg, prepared.renderOptions.TunnelIdent),
+		ProxyProbeAddr:        proxyProbeAddr,
+		ProxyProbeTarget:      proxyProbeTarget,
 		FlushWebKitNetworking: cfg.FlushWebKitNetworking(),
 		PrivilegedLaunch:      launch,
 		Sidecars:              prepared.sidecars,
@@ -1182,6 +1186,87 @@ func overlayDNSDomains(options singbox.RenderOptions) []string {
 	return append([]string(nil), options.OverlayDNS.Domains...)
 }
 
+func startupReadinessHostsForConfig(cfg config.ProjectConfig, activeTunnels []string) []string {
+	candidates := append(criticalDNSProbeHosts(cfg, 4, false), "cloudflare.com", "example.com")
+	seen := make(map[string]struct{}, len(candidates))
+	out := make([]string, 0, 2)
+	for _, host := range candidates {
+		host = strings.TrimSpace(host)
+		if host == "" {
+			continue
+		}
+		if _, dup := seen[host]; dup {
+			continue
+		}
+		seen[host] = struct{}{}
+		eval, err := cfg.EvalHost(host, nil, activeTunnels)
+		if err != nil {
+			continue
+		}
+		if eval.DNSServer == "dns-proxy" && eval.Action != config.RoutingActionReject && eval.Action != "block" {
+			out = append(out, host)
+			if len(out) >= 2 {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func sidecarSocksAddr(cfg config.ProjectConfig, engine string) string {
+	switch engine {
+	case config.EngineAWG:
+		return net.JoinHostPort(cfg.AWGSocksListen(), strconv.Itoa(cfg.AWGSocksPort()))
+	case config.EngineXray:
+		return net.JoinHostPort(cfg.XraySocksListen(), strconv.Itoa(cfg.XraySocksPort()))
+	default:
+		return ""
+	}
+}
+
+// proxyDNSProbeTarget returns the effective upstream IP:port that sing-box
+// dials over outbound "proxy" for dns-proxy, mirroring singbox/render.go.
+func proxyDNSProbeTarget(cfg config.ProjectConfig, engine string) string {
+	pr := cfg.ProxyResolver()
+	addr := strings.TrimSpace(pr.Address)
+	if addr == "" {
+		return ""
+	}
+	proxyType := strings.ToLower(strings.TrimSpace(pr.Type))
+	if engine == config.EngineAWG && proxyType == "" && (addr == "1.1.1.1" || addr == "8.8.8.8") {
+		addr = "8.8.4.4"
+	}
+	port := pr.Port
+	switch proxyType {
+	case "udp":
+		// UDP-only DNS upstream cannot be verified with a SOCKS5 TCP CONNECT probe.
+		return ""
+	case "tcp":
+		if port <= 0 {
+			port = 53
+		}
+	case "tls":
+		if port <= 0 {
+			port = 853
+		}
+	default:
+		if engine == config.EngineAWG {
+			port = 53
+		} else if port <= 0 {
+			port = 853
+		}
+	}
+	return net.JoinHostPort(addr, strconv.Itoa(port))
+}
+
+func startupProxyProbeSpec(cfg config.ProjectConfig, engine string) (string, string) {
+	socksAddr := sidecarSocksAddr(cfg, engine)
+	if socksAddr == "" {
+		return "", ""
+	}
+	return socksAddr, proxyDNSProbeTarget(cfg, engine)
+}
+
 // startPrepared is shared by legacy start and the unified provider adapter.
 func (a *App) startPrepared(cfg config.ProjectConfig, prepared preparedStart) (session.CurrentSession, error) {
 	addresses := cfg.TunAddresses()
@@ -1194,6 +1279,7 @@ func (a *App) startPrepared(cfg config.ProjectConfig, prepared preparedStart) (s
 	}
 
 	a.applyFailClosedBeforeStart(cfg)
+	proxyProbeAddr, proxyProbeTarget := startupProxyProbeSpec(cfg, prepared.engine)
 	return startSessionFunc(cfg.CacheDir, prepared.target, prepared.profile, session.StartOptions{
 		Mode:                  cfg.NetworkMode(),
 		Engine:                prepared.engine,
@@ -1203,6 +1289,9 @@ func (a *App) startPrepared(cfg config.ProjectConfig, prepared preparedStart) (s
 		OverlayDNSActive:      prepared.renderOptions.OverlayDNS != nil,
 		OverlayDNSDomains:     overlayDNSDomains(prepared.renderOptions),
 		SystemDNSServers:      servers,
+		ReadinessHosts:        startupReadinessHostsForConfig(cfg, prepared.renderOptions.TunnelIdent),
+		ProxyProbeAddr:        proxyProbeAddr,
+		ProxyProbeTarget:      proxyProbeTarget,
 		FlushWebKitNetworking: cfg.FlushWebKitNetworking(),
 		PrivilegedLaunch:      cfg.LaunchOrDefault(),
 		Sidecars:              prepared.sidecars,

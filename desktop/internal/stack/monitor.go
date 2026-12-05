@@ -3,6 +3,7 @@ package stack
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -440,13 +441,28 @@ func (m *Monitor) CheckOnce(ctx context.Context) (bool, error) {
 		m.mu.Lock()
 		st = m.ensureMemberStateLocked(member)
 		next := m.advanceBackoffLocked(st, policy)
-		delay := m.opts.Jitter(next, policy.InitialBackoff, policy.MaxBackoff)
+		isPermAuth := isPermanentCredentialError(recErr)
+		if isPermAuth && next < permanentCredentialBackoff {
+			next = permanentCredentialBackoff
+			st.currentBackoffDur = next
+			st.CurrentBackoff = next.String()
+		}
+		maxDelay := policy.MaxBackoff
+		if next > maxDelay {
+			maxDelay = next
+		}
+		delay := m.opts.Jitter(next, policy.InitialBackoff, maxDelay)
 		st.NextRetryAt = after.Add(delay)
 		st.LastError = recErr.Error()
 		nextRetry := st.NextRetryAt
 		m.mu.Unlock()
-		m.logf("reconnect_failed tunnel=%s attempt=%d backoff=%s next_retry=%s err=%v",
-			selector, attemptNum, delay.Round(time.Millisecond), nextRetry.Format(time.RFC3339), recErr)
+		if isPermAuth {
+			m.logf("reconnect_failed tunnel=%s attempt=%d kind=credential_unavailable backoff=%s next_retry=%s err=%v",
+				selector, attemptNum, delay.Round(time.Millisecond), nextRetry.Format(time.RFC3339), recErr)
+		} else {
+			m.logf("reconnect_failed tunnel=%s attempt=%d backoff=%s next_retry=%s err=%v",
+				selector, attemptNum, delay.Round(time.Millisecond), nextRetry.Format(time.RFC3339), recErr)
+		}
 	}
 
 	// Prune tunnels that were explicitly stopped via `wave-tun down` / `stop`.
@@ -665,9 +681,27 @@ var egressDegradedLogPatterns = []string{
 	"outbound/vless: connection reset",
 }
 
+const permanentCredentialBackoff = 15 * time.Minute
+
+func isPermanentCredentialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ref *StackError
+	if errors.As(err, &ref) && ref.Code != ProviderPrepareFailed {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "credential unavailable") ||
+		strings.Contains(lower, "interaction not allowed") ||
+		(strings.Contains(lower, "keychain") && (strings.Contains(lower, "unavailable") || strings.Contains(lower, "missing")))
+}
+
 // SidecarDegradedLogPatterns matches errors written to sidecar logs (e.g. _awg-proxy).
 var SidecarDegradedLogPatterns = []string{
 	"awg-proxy device error",
+	"awg-proxy handshake timeout",
+	"awg-proxy handshake stale",
 	"awg proxy failed",
 }
 

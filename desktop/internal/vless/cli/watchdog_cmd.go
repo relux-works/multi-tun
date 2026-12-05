@@ -16,7 +16,6 @@ import (
 	"runtime"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -48,9 +47,10 @@ type watchdogProcessRecord struct {
 // Injectable seams so CLI unit tests never spawn real background watchdogs or
 // probe host interfaces/resolvers.
 var (
-	ensureWatchdogRunningFunc = ensureWatchdogRunning
-	stopWatchdogFunc          = stopWatchdog
-	watchdogDialContextFunc   = func(ctx context.Context, network, address string) (net.Conn, error) {
+	ensureWatchdogRunningFunc     = ensureWatchdogRunning
+	stopWatchdogFunc              = stopWatchdog
+	readWatchdogProcessStatusFunc = readWatchdogProcessStatus
+	watchdogDialContextFunc       = func(ctx context.Context, network, address string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, network, address)
 	}
@@ -59,9 +59,13 @@ var (
 	watchdogNowFunc               = func() time.Time { return time.Now().UTC() }
 	watchdogDNSProbeInterval      = 15 * time.Second
 	watchdogDNSProbeTimeout       = 3 * time.Second
+	watchdogProxyProbeTimeout     = 3 * time.Second
 	watchdogCurrentDNSServersFunc = session.CurrentServiceDNSServers
 	watchdogResolveIPFunc         = func(ctx context.Context, host string) ([]netip.Addr, error) {
 		return net.DefaultResolver.LookupNetIP(ctx, "ip4", host)
+	}
+	watchdogProxyProbeFunc = func(ctx context.Context, proxyAddr, targetAddr string) error {
+		return session.ProbeSOCKS5TCPWithDialer(ctx, watchdogDialContextFunc, proxyAddr, targetAddr)
 	}
 	watchdogHealSystemDNSFunc = session.HealSystemDNSHandoff
 )
@@ -513,13 +517,8 @@ func checkTunnelMemberHealth(ctx context.Context, cfg config.ProjectConfig, memb
 				}
 			}
 			// Verify loopback SOCKS5 listener on sidecar engines (AmneziaWG / Xray).
-			var socksAddr string
-			switch engineType {
-			case config.EngineAWG:
-				socksAddr = net.JoinHostPort(effective.AWGSocksListen(), strconv.Itoa(effective.AWGSocksPort()))
-			case config.EngineXray:
-				socksAddr = net.JoinHostPort(effective.XraySocksListen(), strconv.Itoa(effective.XraySocksPort()))
-			}
+			socksAddr := sidecarSocksAddr(effective, engineType)
+			proxyTarget := proxyDNSProbeTarget(effective, engineType)
 			if socksAddr != "" {
 				dialCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 				conn, derr := watchdogDialContextFunc(dialCtx, "tcp", socksAddr)
@@ -529,15 +528,14 @@ func checkTunnelMemberHealth(ctx context.Context, cfg config.ProjectConfig, memb
 				}
 				_ = conn.Close()
 			}
-			// Verify macOS system DNS handoff integrity and live resolution of
-			// critical egress hosts on active TUN sessions so wedged
-			// mDNSResponder UDP sockets (e.g. EAGAIN after AdGuard NE restart)
-			// or State:/Network/Global/DNS drift are detected and self-healed.
+			// Verify macOS system DNS handoff integrity, live resolution of
+			// critical egress hosts, and end-to-end SOCKS5 proxy dataplane
+			// reachability on active TUN sessions.
 			if hasCurrentSession && curSession.Mode == config.RenderModeTun && len(curSession.DNSHandoffServers) > 0 {
 				now := watchdogNowFunc()
 				due := cursor == nil || cursor.ForceDNSProbe || cursor.LastDNSProbeAt.IsZero() || now.Sub(cursor.LastDNSProbeAt) >= watchdogDNSProbeInterval
 				if due {
-					dnsRes := checkEgressSystemDNSHealth(ctx, effective, curSession)
+					dnsRes := checkEgressSystemDNSHealth(ctx, effective, curSession, socksAddr, proxyTarget)
 					if !dnsRes.Healthy {
 						// Leave LastDNSProbeAt cleared so consecutive ticks re-probe
 						// immediately without resetting ConsecutiveFailures.
@@ -620,7 +618,17 @@ func criticalDNSProbeHosts(cfg config.ProjectConfig, limit int, fallbackDefault 
 	return hosts
 }
 
-func checkEgressSystemDNSHealth(ctx context.Context, effective config.ProjectConfig, cur session.CurrentSession) stack.HealthResult {
+func formatFailedDNSHosts(prefix string, failedHosts []string) string {
+	if len(failedHosts) == 0 {
+		return prefix
+	}
+	if len(failedHosts) == 1 {
+		return prefix + ":" + failedHosts[0]
+	}
+	return fmt.Sprintf("%s:%s(+%d)", prefix, failedHosts[0], len(failedHosts)-1)
+}
+
+func checkEgressSystemDNSHealth(ctx context.Context, effective config.ProjectConfig, cur session.CurrentSession, socksAddr, proxyTarget string) stack.HealthResult {
 	expected := normalizeDNSIPv4List(cur.DNSHandoffServers)
 	if watchdogGOOS == "darwin" &&
 		(cur.DNSHandoffMode == "networksetup" || (cur.DNSHandoffMode == "" && strings.TrimSpace(cur.DNSHandoffService) != "")) &&
@@ -641,11 +649,36 @@ func checkEgressSystemDNSHealth(ctx context.Context, effective config.ProjectCon
 		}
 	}
 
+	probeSidecarProxy := func() error {
+		if socksAddr == "" || proxyTarget == "" || watchdogProxyProbeFunc == nil {
+			return nil
+		}
+		pctx, pcancel := context.WithTimeout(ctx, watchdogProxyProbeTimeout)
+		defer pcancel()
+		return watchdogProxyProbeFunc(pctx, socksAddr, proxyTarget)
+	}
+
 	if watchdogResolveIPFunc == nil {
+		if perr := probeSidecarProxy(); perr != nil {
+			return stack.HealthResult{
+				Healthy:      false,
+				Immediate:    false,
+				SelfHealable: false,
+				Reason:       "proxy_dataplane_unreachable:" + socksAddr + "->" + proxyTarget,
+			}
+		}
 		return stack.HealthResult{Healthy: true}
 	}
 	hosts := criticalDNSProbeHosts(effective, watchdogDNSProbeMaxHosts, true)
 	if len(hosts) == 0 {
+		if perr := probeSidecarProxy(); perr != nil {
+			return stack.HealthResult{
+				Healthy:      false,
+				Immediate:    false,
+				SelfHealable: false,
+				Reason:       "proxy_dataplane_unreachable:" + socksAddr + "->" + proxyTarget,
+			}
+		}
 		return stack.HealthResult{Healthy: true}
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, watchdogDNSProbeTimeout)
@@ -675,15 +708,44 @@ func checkEgressSystemDNSHealth(ctx context.Context, effective config.ProjectCon
 	wg.Wait()
 
 	if len(failedHosts) == 0 {
+		// Even when DNS resolves (e.g. from mDNSResponder cache), verify the
+		// sidecar SOCKS5 upstream dataplane actually reaches dns-proxy.
+		if perr := probeSidecarProxy(); perr != nil {
+			return stack.HealthResult{
+				Healthy:      false,
+				Immediate:    false,
+				SelfHealable: false,
+				Reason:       "proxy_dataplane_unreachable:" + socksAddr + "->" + proxyTarget,
+			}
+		}
 		return stack.HealthResult{Healthy: true}
 	}
 	sort.Strings(failedHosts)
+
+	if succeededCount == 0 {
+		// All critical proxy-routed hosts failed: probe the sidecar SOCKS5
+		// upstream directly (bypassing mDNSResponder) to distinguish a dead
+		// proxy dataplane (non-self-healable) from a wedged macOS resolver
+		// (keep SelfHealable=true so Stage-1 DNS self-heal runs).
+		if socksAddr != "" && proxyTarget != "" && watchdogProxyProbeFunc != nil {
+			if perr := probeSidecarProxy(); perr != nil {
+				return stack.HealthResult{
+					Healthy:        false,
+					Immediate:      false,
+					SelfHealable:   false,
+					PartialFailure: false,
+					Reason:         "proxy_dataplane_unreachable:" + socksAddr + "->" + proxyTarget,
+				}
+			}
+		}
+	}
+
 	return stack.HealthResult{
 		Healthy:        false,
 		Immediate:      false,
 		SelfHealable:   true,
 		PartialFailure: succeededCount > 0,
-		Reason:         "system_dns_probe_failed:" + failedHosts[0],
+		Reason:         formatFailedDNSHosts("system_dns_probe_failed", failedHosts),
 	}
 }
 

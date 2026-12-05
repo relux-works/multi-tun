@@ -857,3 +857,127 @@ func TestMonitorDNSSelfHealAndEscalation(t *testing.T) {
 		}
 	})
 }
+
+func TestMonitorPermanentCredentialErrorUsesExtendedBackoff(t *testing.T) {
+	t.Run("credential_unavailable_backs_off_15m", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		now := time.Date(2026, 12, 5, 13, 0, 0, 0, time.UTC)
+		stub := &fixedErrorReconnectCoordinator{
+			members: []MemberState{{
+				Spec:   MemberSpec{Selector: "corp-overlay/outside", Server: "corp-overlay", Profile: "outside", Role: "overlay", Kind: ProviderOpenConnect},
+				Active: false,
+				Status: "reconnecting",
+			}},
+			err: refusal(ProviderPrepareFailed, StatePreparingProviders, "corp-overlay/outside", errors.New("openconnect credential unavailable")),
+		}
+		pol := MonitorPolicy{CheckInterval: 5 * time.Second, FailureThreshold: 1, InitialBackoff: 2 * time.Second, MaxBackoff: 1 * time.Minute, StableResetAfter: 1 * time.Minute}
+		mon := NewMonitor(MonitorOptions{
+			Coordinator:            stub,
+			Policy:                 func() MonitorPolicy { return pol },
+			Log:                    &logBuf,
+			Now:                    func() time.Time { return now },
+			Jitter:                 func(d, _, _ time.Duration) time.Duration { return d },
+			IsAutoReconnectEnabled: func(string) bool { return true },
+			HealthCheck: func(context.Context, MemberState, *LogCursor) HealthResult {
+				return HealthResult{Healthy: false, Immediate: true, Reason: "session process exited"}
+			},
+		})
+
+		if _, err := mon.CheckOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		st := mon.members["corp-overlay"]
+		if st == nil || st.currentBackoffDur < permanentCredentialBackoff {
+			t.Fatalf("expected >= %s backoff on credential unavailable, got %+v", permanentCredentialBackoff, st)
+		}
+		if st.NextRetryAt.Sub(now) < permanentCredentialBackoff {
+			t.Fatalf("expected NextRetryAt >= +%s, got +%s", permanentCredentialBackoff, st.NextRetryAt.Sub(now))
+		}
+		if !strings.Contains(logBuf.String(), "kind=credential_unavailable") {
+			t.Fatalf("expected kind=credential_unavailable in log:\n%s", logBuf.String())
+		}
+	})
+
+	t.Run("transient_start_error_uses_initial_backoff", func(t *testing.T) {
+		now := time.Date(2026, 12, 5, 13, 0, 0, 0, time.UTC)
+		stub := &fixedErrorReconnectCoordinator{
+			members: []MemberState{{
+				Spec:   MemberSpec{Selector: "egress-us/primary", Server: "egress-us", Profile: "primary", Role: "egress", Kind: ProviderAmneziaAWG},
+				Active: false,
+				Status: "reconnecting",
+			}},
+			err: refusal(ProviderStartFailed, StateApplyingCorePrimitives, "egress-us/primary", errors.New("timed out waiting for public DNS readiness")),
+		}
+		pol := MonitorPolicy{CheckInterval: 5 * time.Second, FailureThreshold: 1, InitialBackoff: 2 * time.Second, MaxBackoff: 1 * time.Minute, StableResetAfter: 1 * time.Minute}
+		mon := NewMonitor(MonitorOptions{
+			Coordinator:            stub,
+			Policy:                 func() MonitorPolicy { return pol },
+			Now:                    func() time.Time { return now },
+			Jitter:                 func(d, _, _ time.Duration) time.Duration { return d },
+			IsAutoReconnectEnabled: func(string) bool { return true },
+			HealthCheck: func(context.Context, MemberState, *LogCursor) HealthResult {
+				return HealthResult{Healthy: false, Immediate: true, Reason: "session process exited"}
+			},
+		})
+
+		if _, err := mon.CheckOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		st := mon.members["egress-us"]
+		if st == nil || st.currentBackoffDur != 2*time.Second {
+			t.Fatalf("expected initial 2s backoff on transient start error, got %+v", st)
+		}
+	})
+
+	t.Run("start_error_mentioning_keychain_does_not_trigger_prepare_backoff", func(t *testing.T) {
+		now := time.Date(2026, 12, 5, 13, 0, 0, 0, time.UTC)
+		stub := &fixedErrorReconnectCoordinator{
+			members: []MemberState{{
+				Spec:   MemberSpec{Selector: "corp-overlay/outside", Server: "corp-overlay", Profile: "outside", Role: "overlay", Kind: ProviderOpenConnect},
+				Active: false,
+				Status: "reconnecting",
+			}},
+			err: refusal(ProviderStartFailed, StateApplyingCorePrimitives, "corp-overlay/outside", errors.New("keychain missing transient error")),
+		}
+		pol := MonitorPolicy{CheckInterval: 5 * time.Second, FailureThreshold: 1, InitialBackoff: 2 * time.Second, MaxBackoff: 1 * time.Minute, StableResetAfter: 1 * time.Minute}
+		mon := NewMonitor(MonitorOptions{
+			Coordinator:            stub,
+			Policy:                 func() MonitorPolicy { return pol },
+			Now:                    func() time.Time { return now },
+			Jitter:                 func(d, _, _ time.Duration) time.Duration { return d },
+			IsAutoReconnectEnabled: func(string) bool { return true },
+			HealthCheck: func(context.Context, MemberState, *LogCursor) HealthResult {
+				return HealthResult{Healthy: false, Immediate: true, Reason: "session process exited"}
+			},
+		})
+
+		if _, err := mon.CheckOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		st := mon.members["corp-overlay"]
+		if st == nil || st.currentBackoffDur != 2*time.Second {
+			t.Fatalf("ProviderStartFailed must not trigger 15m prepare backoff, got %+v", st)
+		}
+	})
+
+	t.Run("sidecar_patterns_include_awg_handshake_failures", func(t *testing.T) {
+		for _, want := range []string{"awg-proxy handshake timeout", "awg-proxy handshake stale"} {
+			if !slices.Contains(SidecarDegradedLogPatterns, want) {
+				t.Fatalf("SidecarDegradedLogPatterns missing %q: %v", want, SidecarDegradedLogPatterns)
+			}
+		}
+	})
+}
+
+type fixedErrorReconnectCoordinator struct {
+	members []MemberState
+	err     error
+}
+
+func (f *fixedErrorReconnectCoordinator) TrackedMembers(context.Context) ([]MemberState, error) {
+	return append([]MemberState(nil), f.members...), nil
+}
+
+func (f *fixedErrorReconnectCoordinator) ReconnectMember(context.Context, string, ReconnectOptions) (StackReport, error) {
+	return StackReport{Verdict: VerdictRefuse}, f.err
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -378,6 +379,7 @@ func TestWatchdogSystemDNSProbeSelfHealAndDoctorCoexistence(t *testing.T) {
 	prevCurDNS := watchdogCurrentDNSServersFunc
 	prevResolve := watchdogResolveIPFunc
 	prevHeal := watchdogHealSystemDNSFunc
+	prevProxy := watchdogProxyProbeFunc
 	t.Cleanup(func() {
 		watchdogInterfaceHealthFunc = prevIface
 		watchdogDialContextFunc = prevDial
@@ -387,6 +389,7 @@ func TestWatchdogSystemDNSProbeSelfHealAndDoctorCoexistence(t *testing.T) {
 		watchdogCurrentDNSServersFunc = prevCurDNS
 		watchdogResolveIPFunc = prevResolve
 		watchdogHealSystemDNSFunc = prevHeal
+		watchdogProxyProbeFunc = prevProxy
 	})
 
 	watchdogGOOS = "darwin"
@@ -395,11 +398,54 @@ func TestWatchdogSystemDNSProbeSelfHealAndDoctorCoexistence(t *testing.T) {
 	watchdogNowFunc = func() time.Time { return now }
 	watchdogInterfaceHealthFunc = func(name string) (bool, bool, error) { return true, true, nil }
 
+	var socksReply atomic.Int32
+	socksReply.Store(0)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				var hdr [2]byte
+				if _, rerr := io.ReadFull(conn, hdr[:]); rerr != nil || hdr[0] != 5 {
+					return
+				}
+				methods := make([]byte, int(hdr[1]))
+				if _, rerr := io.ReadFull(conn, methods); rerr != nil {
+					return
+				}
+				if _, werr := conn.Write([]byte{5, 0}); werr != nil {
+					return
+				}
+				var req [4]byte
+				if _, rerr := io.ReadFull(conn, req[:]); rerr != nil || req[0] != 5 || req[1] != 1 {
+					return
+				}
+				drain := 6
+				if req[3] == 4 {
+					drain = 18
+				} else if req[3] == 3 {
+					var n [1]byte
+					if _, rerr := io.ReadFull(conn, n[:]); rerr != nil {
+						return
+					}
+					drain = int(n[0]) + 2
+				}
+				if _, rerr := io.CopyN(io.Discard, conn, int64(drain)); rerr != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{5, byte(socksReply.Load()), 0, 1, 0, 0, 0, 0, 0, 0})
+			}(c)
+		}
+	}()
 	watchdogDialContextFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
 		return net.Dial(network, ln.Addr().String())
 	}
@@ -514,5 +560,192 @@ func TestWatchdogSystemDNSProbeSelfHealAndDoctorCoexistence(t *testing.T) {
 	}
 	if len(h.Findings) != 1 || h.Findings[0].Code != diag.FindingDNSResolverWedged {
 		t.Fatalf("expected dns_resolver_wedged finding, got %+v", h.Findings)
+	}
+
+	// 7. Dead SOCKS5 upstream (reply code 5 = connection refused) reports
+	// proxy_dataplane_unreachable with SelfHealable=false even when DNS resolves from cache.
+	socksReply.Store(5)
+	cursor.ForceDNSProbe = true
+	watchdogResolveIPFunc = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("198.51.100.5")}, nil
+	}
+	res = checkTunnelMemberHealth(context.Background(), cfg, member, cursor)
+	cursor.ForceDNSProbe = false
+	if res.Healthy || res.SelfHealable || !strings.HasPrefix(res.Reason, "proxy_dataplane_unreachable:") {
+		t.Fatalf("expected non-self-healable proxy_dataplane_unreachable on SOCKS5 code=5, got %+v", res)
+	}
+
+	// 8. When sidecar SOCKS5 upstream succeeds while critical proxy hosts fail and
+	// direct control resolves, keep SelfHealable=true so a wedged macOS mDNSResponder
+	// still gets Stage-1 self-heal.
+	socksReply.Store(0)
+	cursor.ForceDNSProbe = true
+	watchdogResolveIPFunc = func(ctx context.Context, host string) ([]netip.Addr, error) {
+		if host == "yandex.ru" || host == "github.com" {
+			return []netip.Addr{netip.MustParseAddr("198.51.100.6")}, nil
+		}
+		return nil, context.DeadlineExceeded
+	}
+	res = checkTunnelMemberHealth(context.Background(), cfg, member, cursor)
+	cursor.ForceDNSProbe = false
+	if res.Healthy || !res.SelfHealable || !strings.HasPrefix(res.Reason, "system_dns_probe_failed:") {
+		t.Fatalf("expected SelfHealable system_dns_probe_failed when SOCKS5 upstream is healthy, got %+v", res)
+	}
+
+	// 9. Without a sidecar SOCKS5 probe (native sing-box), keep SelfHealable=true so
+	// a wedged macOS mDNSResponder still gets Stage-1 self-heal before reconnect escalation.
+	nativeRes := checkEgressSystemDNSHealth(context.Background(), effective, curSess, "", "")
+	if nativeRes.Healthy || !nativeRes.SelfHealable || nativeRes.PartialFailure || !strings.HasPrefix(nativeRes.Reason, "system_dns_probe_failed:") {
+		t.Fatalf("expected SelfHealable system_dns_probe_failed on native egress, got %+v", nativeRes)
+	}
+}
+
+func TestStartupReadinessHostsForConfigSelectsProxyRoutedHosts(t *testing.T) {
+	cfgPath := setupConfiguratorFixture(t)
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := true
+	cfg.Routing.BypassSuffixes = append(cfg.Routing.BypassSuffixes, "github.com", ".ru")
+	cfg.FailClosed = &config.FailClosedConfig{
+		Enabled:        &tr,
+		AllowedTunnels: []string{"egress-a/us"},
+		Services: []config.FailClosedServiceRef{
+			{Name: "claude"},
+			{Name: "antigravity"},
+		},
+	}
+
+	// Allowed tunnel: selects proxy-routed critical hosts (never github.com / yandex.ru).
+	hosts := startupReadinessHostsForConfig(cfg, []string{"egress-a/us"})
+	if len(hosts) == 0 {
+		t.Fatalf("expected non-empty proxy-routed readiness hosts")
+	}
+	for _, h := range hosts {
+		if h == "github.com" || h == "yandex.ru" {
+			t.Fatalf("bypassed direct host %q must not be selected for proxy readiness: %v", h, hosts)
+		}
+		eval, err := cfg.EvalHost(h, nil, []string{"egress-a/us"})
+		if err != nil || eval.DNSServer != "dns-proxy" {
+			t.Fatalf("selected host %q did not evaluate to dns-proxy: eval=%+v err=%v", h, eval, err)
+		}
+	}
+
+	// Disallowed tunnel (guard-block blocks claude/antigravity): falls back to
+	// unblocked dns-proxy host (cloudflare.com) instead of deadlocking startup.
+	fallbackHosts := startupReadinessHostsForConfig(cfg, []string{"other-egress/de"})
+	if len(fallbackHosts) == 0 || !slices.Contains(fallbackHosts, "cloudflare.com") {
+		t.Fatalf("expected cloudflare.com fallback for guard-blocked tunnel, got %v", fallbackHosts)
+	}
+}
+
+func TestStackStatusSurfacesDegradedWatchdogMember(t *testing.T) {
+	cfgPath := setupConfiguratorFixture(t)
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	effective, _, err := cfg.Effective(config.SelectionOptions{Server: "amnezia", Profile: "us"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(effective.CacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an active egress session owned by current test process.
+	selfPID := os.Getpid()
+	selfComm, selfStart, err := processidentity.Read(selfPID)
+	if err != nil {
+		t.Skipf("processidentity unavailable: %v", err)
+	}
+	if err := session.SaveCurrent(effective.CacheDir, session.CurrentSession{
+		ID:             "sess-status-1",
+		PID:            selfPID,
+		ProcessComm:    selfComm,
+		ProcessStart:   selfStart,
+		InterfaceName:  "utun233",
+		Mode:           config.RenderModeTun,
+		Engine:         config.EngineAWG,
+		ResolvedServer: "amnezia",
+		ResolvedAlias:  "us",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Persist active-stack.json so maybeStackStatus handles the coordinated stack.
+	if err := os.WriteFile(filepath.Join(cfg.CacheDir, "active-stack.json"), []byte(`{"Version":1,"Members":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Persist running watchdog PID matching current process identity.
+	if err := writeWatchdogProcessRecord(cfg.CacheDir, cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	// Persist watchdog snapshot marking amnezia/us unhealthy.
+	snapData, err := json.MarshalIndent(stack.WatchdogSnapshot{
+		Version:   1,
+		PID:       selfPID,
+		UpdatedAt: time.Now().UTC(),
+		Members: []stack.MemberMonitorStatus{{
+			Selector:            "amnezia/us",
+			Server:              "amnezia",
+			Profile:             "us",
+			Role:                "egress",
+			Healthy:             false,
+			ConsecutiveFailures: 2,
+			LastReason:          "proxy_dataplane_unreachable:127.0.0.1:20809->8.8.4.4:53",
+		}},
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(watchdogStatePath(cfg.CacheDir), snapData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prevIfaceStatus := interfaceStateStatus
+	prevStackRead := readWatchdogProcessStatusFunc
+	t.Cleanup(func() {
+		interfaceStateStatus = prevIfaceStatus
+		readWatchdogProcessStatusFunc = prevStackRead
+	})
+	interfaceStateStatus = func(name string) (bool, []string, error) { return true, []string{"198.18.0.1/30"}, nil }
+	readWatchdogProcessStatusFunc = func(dir string) (*watchdogProcessRecord, bool) {
+		return &watchdogProcessRecord{PID: selfPID, StartedAt: time.Now().UTC()}, true
+	}
+
+	var stdout, stderr bytes.Buffer
+	app := &App{stdout: &stdout, stderr: &stderr}
+	handled, code := app.maybeStackStatus(cfgPath, "", "", nil)
+	if !handled || code != 0 {
+		t.Fatalf("maybeStackStatus() = (%t, %d), stderr=%s", handled, code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "stack: degraded (1 active, 1 unhealthy)") ||
+		!strings.Contains(out, "health=degraded") ||
+		!strings.Contains(out, "reason=proxy_dataplane_unreachable:127.0.0.1:20809->8.8.4.4:53") {
+		t.Fatalf("expected degraded status output from watchdog snapshot, got:\n%s", out)
+	}
+
+	// Negative control: stale snapshot (>5m old) or mismatched PID must NOT falsely mark active stack degraded.
+	staleSnap, _ := json.MarshalIndent(stack.WatchdogSnapshot{
+		Version:   1,
+		PID:       selfPID,
+		UpdatedAt: time.Now().UTC().Add(-10 * time.Minute),
+		Members: []stack.MemberMonitorStatus{{
+			Selector:   "amnezia/us",
+			Server:     "amnezia",
+			Profile:    "us",
+			Healthy:    false,
+			LastReason: "stale_reason",
+		}},
+	}, "", "  ")
+	if err := os.WriteFile(watchdogStatePath(cfg.CacheDir), staleSnap, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	handled, code = app.maybeStackStatus(cfgPath, "", "", nil)
+	if !handled || code != 0 || strings.Contains(stdout.String(), "degraded") {
+		t.Fatalf("stale watchdog snapshot must not mark stack degraded, got:\n%s", stdout.String())
 	}
 }

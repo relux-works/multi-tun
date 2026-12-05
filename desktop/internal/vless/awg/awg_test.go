@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -584,3 +585,185 @@ func (offlineBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) { retur
 func (offlineBind) Close() error                                         { return nil }
 func (offlineBind) SetMark(uint32) error                                 { return nil }
 func (offlineBind) Send([][]byte, conn.Endpoint) error                   { return nil }
+
+func TestMonitorHandshakesLogsTransitionsWithoutSecretLeak(t *testing.T) {
+	prevPoll, prevWin, prevStale, prevNow := handshakePollInterval, handshakeTimeoutWindow, handshakeStaleAfter, handshakeNow
+	t.Cleanup(func() {
+		handshakePollInterval = prevPoll
+		handshakeTimeoutWindow = prevWin
+		handshakeStaleAfter = prevStale
+		handshakeNow = prevNow
+	})
+
+	var (
+		mu       sync.Mutex
+		now      = time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+		ipcState = "private_key=deadbeefdeadbeef\npreshared_key=cafebabecafebabe\nlast_handshake_time_sec=0\n"
+		logs     []string
+	)
+	handshakePollInterval = 5 * time.Millisecond
+	handshakeTimeoutWindow = 10 * time.Second
+	handshakeStaleAfter = 180 * time.Second
+	handshakeNow = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	firstPoll := make(chan struct{})
+	var firstOnce sync.Once
+	go func() {
+		defer close(done)
+		monitorHandshakes(ctx, func() (string, error) {
+			firstOnce.Do(func() { close(firstPoll) })
+			mu.Lock()
+			defer mu.Unlock()
+			return ipcState, nil
+		}, true, func(line string) {
+			mu.Lock()
+			logs = append(logs, line)
+			mu.Unlock()
+		})
+	}()
+	// LIFO cleanup: stop and join goroutine BEFORE restoring package globals.
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	select {
+	case <-firstPoll:
+	case <-time.After(time.Second):
+		t.Fatal("monitorHandshakes did not poll")
+	}
+
+	waitForLog := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			for _, l := range logs {
+				if l == want {
+					mu.Unlock()
+					return
+				}
+			}
+			mu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		t.Fatalf("timed out waiting for %q; logs=%v", want, logs)
+	}
+
+	// Advance past initial handshake timeout -> timeout emitted once.
+	mu.Lock()
+	now = now.Add(20 * time.Second)
+	mu.Unlock()
+	waitForLog("awg-proxy handshake timeout")
+
+	// Peer completes handshake -> ok emitted.
+	mu.Lock()
+	hs := now.Unix()
+	ipcState = "private_key=deadbeefdeadbeef\nlast_handshake_time_sec=" + strconv.FormatInt(hs, 10) + "\n"
+	mu.Unlock()
+	waitForLog("awg-proxy handshake ok")
+
+	// Handshake ages past 180s with persistent keepalive -> stale emitted.
+	mu.Lock()
+	now = now.Add(200 * time.Second)
+	mu.Unlock()
+	waitForLog("awg-proxy handshake stale")
+
+	cancel()
+	<-done
+
+	mu.Lock()
+	joined := strings.Join(logs, "\n")
+	mu.Unlock()
+	if strings.Contains(joined, "deadbeef") || strings.Contains(joined, "cafebabe") || strings.Contains(joined, "private_key") {
+		t.Fatalf("handshake monitor leaked UAPI secret material: %s", joined)
+	}
+}
+
+func TestHasEnabledKeepalive(t *testing.T) {
+	for _, disabled := range []string{"", "0", "0-0", " 0 - 0 ", "invalid"} {
+		if hasEnabledKeepalive(disabled) {
+			t.Fatalf("hasEnabledKeepalive(%q) = true, want false", disabled)
+		}
+	}
+	for _, enabled := range []string{"25", "25-35", "0-10"} {
+		if !hasEnabledKeepalive(enabled) {
+			t.Fatalf("hasEnabledKeepalive(%q) = false, want true", enabled)
+		}
+	}
+}
+
+func TestMonitorHandshakesIdleWithoutKeepaliveDoesNotFalseAlarm(t *testing.T) {
+	prevPoll, prevWin, prevStale, prevNow := handshakePollInterval, handshakeTimeoutWindow, handshakeStaleAfter, handshakeNow
+	t.Cleanup(func() {
+		handshakePollInterval = prevPoll
+		handshakeTimeoutWindow = prevWin
+		handshakeStaleAfter = prevStale
+		handshakeNow = prevNow
+	})
+
+	var (
+		mu    sync.Mutex
+		now   = time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+		polls int
+		logs  []string
+	)
+	handshakePollInterval = 5 * time.Millisecond
+	handshakeTimeoutWindow = 10 * time.Second
+	handshakeStaleAfter = 180 * time.Second
+	handshakeNow = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		monitorHandshakes(ctx, func() (string, error) {
+			mu.Lock()
+			polls++
+			mu.Unlock()
+			return "last_handshake_time_sec=0\ntx_bytes=0\n", nil
+		}, false, func(line string) {
+			mu.Lock()
+			logs = append(logs, line)
+			mu.Unlock()
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	mu.Lock()
+	now = now.Add(30 * time.Second)
+	mu.Unlock()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		p := polls
+		mu.Unlock()
+		if p >= 3 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(logs) != 0 {
+		t.Fatalf("idle peer without keepalive or tx traffic emitted false logs: %v", logs)
+	}
+}

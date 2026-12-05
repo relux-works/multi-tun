@@ -1,9 +1,12 @@
 package vpncore
 
 import (
+	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -707,5 +710,91 @@ func TestFailClosedRefusesSymlinkedState(t *testing.T) {
 	}
 	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("link target was written")
+	}
+}
+
+// Claim (BUG-005): macOS /sbin/pfctl unconditionally prints ALTQ notices to stderr
+// on every invocation. pfctlVPNCore must separate stdout from stderr so -s rules
+// and -T show are never polluted with ALTQ stderr lines (preventing infinite 5s
+// false recoveries), while -E still extracts Token from stderr and real foreign
+// rules on stdout are still rejected.
+func TestFailClosedPFCTLALTQStderrIgnoredWhileForeignRuleDetected(t *testing.T) {
+	prevExec := execCommandContextVPNCore
+	t.Cleanup(func() { execCommandContextVPNCore = prevExec })
+
+	var extraStdoutRule string
+	tokenOnStdout := false
+	execCommandContextVPNCore = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		if name != "/sbin/pfctl" {
+			t.Fatalf("unexpected command %q", name)
+		}
+		j := strings.Join(args, " ")
+		script := "printf 'No ALTQ support in kernel\\nALTQ related functions disabled\\n' >&2\n"
+		switch {
+		case j == "-E":
+			if tokenOnStdout {
+				script += "printf 'pf enabled\\nToken : 929292\\n'\n"
+			} else {
+				script += "printf 'pf enabled\\nToken : 919191\\n' >&2\n"
+			}
+		case j == "-s info":
+			script += "printf 'Status: Enabled for 0 days 00:05:00\\n'\n"
+		case strings.HasSuffix(j, "-s rules"):
+			script += "printf 'block return out quick on en0 from any to <failclosed>\\n'\n"
+			if extraStdoutRule != "" {
+				script += "printf '%s\\n' " + strconv.Quote(extraStdoutRule) + "\n"
+			}
+		case strings.HasSuffix(j, "-T show"):
+			script += "printf '   104.18.32.47\\n   160.79.104.0/23\\n'\n"
+		default:
+			script += "cat >/dev/null\n"
+		}
+		return exec.CommandContext(ctx, "/bin/sh", "-c", script)
+	}
+
+	m := &failClosedManager{
+		statePath:  filepath.Join(resolvedTempDir(t), "fc.json"),
+		pfctl:      execPFCTL,
+		now:        time.Now,
+		interfaces: func() ([]string, error) { return []string{"en0"}, nil },
+	}
+	if err := m.Apply(goodReq); err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+	st, err := m.Status()
+	if err != nil {
+		t.Fatalf("Status() error = %v", err)
+	}
+	if !st.TokenHeld || !st.PFEnabled || !st.AnchorLoaded || !st.TableMatches || !st.Enforcing || st.LiveTableEntries != 2 {
+		t.Fatalf("expected clean enforcing status despite ALTQ stderr, got %+v", st)
+	}
+	if finding, err := m.Check(); err != nil || finding != "" {
+		t.Fatalf("Check() with ALTQ stderr = (%q, %v), want (\"\", nil)", finding, err)
+	}
+
+	// Negative control: a real foreign rule on stdout must still fail verification.
+	extraStdoutRule = "pass out quick on en0 to <failclosed>"
+	st, err = m.Status()
+	if err != nil {
+		t.Fatalf("Status() negative error = %v", err)
+	}
+	if st.AnchorLoaded || st.Enforcing {
+		t.Fatalf("expected foreign rule on stdout to fail verification, got %+v", st)
+	}
+
+	// Also verify -E token extraction when pfctl writes Token on stdout.
+	extraStdoutRule = ""
+	tokenOnStdout = true
+	m2 := &failClosedManager{
+		statePath:  filepath.Join(resolvedTempDir(t), "fc-stdout.json"),
+		pfctl:      execPFCTL,
+		now:        time.Now,
+		interfaces: func() ([]string, error) { return []string{"en0"}, nil },
+	}
+	if err := m2.Apply(goodReq); err != nil {
+		t.Fatalf("Apply(stdout token) error = %v", err)
+	}
+	if st2, err := m2.Status(); err != nil || !st2.TokenHeld || !st2.Enforcing {
+		t.Fatalf("Status(stdout token) = (%+v, %v), want TokenHeld && Enforcing", st2, err)
 	}
 }
