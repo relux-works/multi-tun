@@ -1,7 +1,7 @@
 # WaveTun — Unified Compiled Specification
 
 - **Project ID:** `proj_cekgqm644n6agzx4q63hyyd5tu`
-- **Board Sequence (`board_seq`):** `488`
+- **Board Sequence (`board_seq`):** `490`
 - **Published Nodes:** `15` (`14` support edges)
 
 ## Table of Contents
