@@ -3,7 +3,7 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `axiloom spec sync --commit`.
 
 - **Project:** `WaveTun` (`proj_cekgqm644n6agzx4q63hyyd5tu`)
-- **Board Sequence (`board_seq`):** `485`
+- **Board Sequence (`board_seq`):** `486`
 - **Published Nodes:** `15` (`14` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
