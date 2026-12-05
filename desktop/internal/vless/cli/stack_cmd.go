@@ -100,6 +100,9 @@ func (a *App) buildStackCoordinator(cfg config.ProjectConfig, path string, refre
 					if restoreErr := restoreFiles(payload.previous); restoreErr != nil {
 						err = errors.Join(err, restoreErr)
 					}
+					if started.ID == "" && started.PID == 0 && len(started.Sidecars) == 0 && !errors.Is(err, session.ErrNothingStarted) {
+						err = errors.Join(err, stack.ErrStartOutcomeUnknown)
+					}
 					return m, err
 				}
 				a.refreshStackProtection(payload.cfg, started)
@@ -185,6 +188,9 @@ func explicitOverlay(r stack.RoutingFragment, d stack.DNSFragment) singbox.Rende
 	return singbox.RenderOptions{OverlayDNS: &singbox.OverlayDNS{Domains: append([]string(nil), d.Domains...), BypassDomains: append([]string(nil), d.BypassDomains...), Nameservers: append([]string(nil), d.Nameservers...), RouteExcludes: append([]string(nil), r.RouteExcludes...), Interface: d.Interface}}
 }
 func (a *App) prepareStackTUN(ctx context.Context, root config.ProjectConfig, path string, spec stack.MemberSpec, r stack.RoutingFragment, d stack.DNSFragment, refresh bool) (stackTUNPrepared, error) {
+	return a.prepareStackTUNWithOptions(ctx, root, path, spec, r, d, refresh, false)
+}
+func (a *App) prepareStackTUNWithOptions(ctx context.Context, root config.ProjectConfig, path string, spec stack.MemberSpec, r stack.RoutingFragment, d stack.DNSFragment, refresh, reuseActiveAWG bool) (stackTUNPrepared, error) {
 	if err := ctx.Err(); err != nil {
 		return stackTUNPrepared{}, err
 	}
@@ -199,7 +205,7 @@ func (a *App) prepareStackTUN(ctx context.Context, root config.ProjectConfig, pa
 		return stackTUNPrepared{}, err
 	}
 	overlay := explicitOverlay(r, d)
-	prepared, err := a.prepareStart(effective, (startOptions{configPath: path, serverName: spec.Server, configProfile: spec.Profile, refresh: refresh, refreshSet: true, renderOptions: &overlay, routingFragment: &r}).withEffectiveSelection(sel))
+	prepared, err := a.prepareStartContext(ctx, effective, (startOptions{configPath: path, serverName: spec.Server, configProfile: spec.Profile, refresh: refresh, refreshSet: true, reuseActiveAWG: reuseActiveAWG, renderOptions: &overlay, routingFragment: &r}).withEffectiveSelection(sel))
 	if err == nil {
 		err = preflightReplacement(prepared)
 	}
@@ -274,7 +280,7 @@ func (a *App) refreshStackProtection(cfg config.ProjectConfig, started session.C
 	}
 }
 func (a *App) reconcileStackTUN(ctx context.Context, root config.ProjectConfig, path string, spec stack.MemberSpec, r stack.RoutingFragment, d stack.DNSFragment) (stack.MemberState, error) {
-	payload, err := a.prepareStackTUN(ctx, root, path, spec, r, d, false)
+	payload, err := a.prepareStackTUNWithOptions(ctx, root, path, spec, r, d, false, true)
 	if err != nil {
 		return stack.MemberState{}, err
 	}
@@ -759,7 +765,11 @@ func (a *App) maybeStackStatus(path, server, profile string, args []string) (boo
 	for _, m := range status.Members {
 		if m.Active {
 			activeCount++
+		}
+		if m.Active || m.Tracked {
 			if wm, ok := lookupWDHealth(m); ok && !wm.Healthy {
+				unhealthyCount++
+			} else if !m.Active && m.Tracked {
 				unhealthyCount++
 			}
 		}
@@ -770,7 +780,9 @@ func (a *App) maybeStackStatus(path, server, profile string, args []string) (boo
 		fmt.Fprintf(a.stdout, "stack: %s (%d active)\n", status.State, activeCount)
 	}
 	for _, m := range status.Members {
-		if !m.Active && selected == "" {
+		wm, hasWD := lookupWDHealth(m)
+		desiredOrActive := m.Active || m.Tracked
+		if !desiredOrActive && selected == "" {
 			continue
 		}
 		bullet := "○"
@@ -788,11 +800,29 @@ func (a *App) maybeStackStatus(path, server, profile string, args []string) (boo
 		if autoOn, _, _, aerr := cfg.AutoReconnectFor(stack.CanonicalMemberSelector(m.Spec)); aerr == nil && autoOn {
 			extra += "  auto_reconnect=on"
 		}
-		if m.Active {
-			if wm, ok := lookupWDHealth(m); ok && !wm.Healthy {
+		if desiredOrActive {
+			if hasWD && !wm.Healthy {
 				extra += "  health=degraded"
 				if reason := strings.TrimSpace(wm.LastReason); reason != "" {
 					extra += "  reason=" + reason
+				}
+			} else if !m.Active && m.Tracked {
+				extra += "  health=degraded"
+				if reason := strings.TrimSpace(m.Error); reason != "" {
+					extra += "  reason=" + reason
+				}
+			} else if m.Active {
+				from := strings.TrimSpace(m.FailoverFrom)
+				reason := strings.TrimSpace(m.FailoverReason)
+				if from == "" && hasWD {
+					from = strings.TrimSpace(wm.FailoverFrom)
+					reason = strings.TrimSpace(wm.FailoverReason)
+				}
+				if from != "" {
+					extra += "  failover_from=" + from
+					if reason != "" {
+						extra += "  failover_reason=" + reason
+					}
 				}
 			}
 		}

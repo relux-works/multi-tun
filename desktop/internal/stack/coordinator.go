@@ -220,9 +220,11 @@ func (c *Coordinator) inspect(ctx context.Context) ([]MemberState, error) {
 	}
 	specs := make([]MemberSpec, 0, len(state.Members)+len(c.configured))
 	seen := map[string]bool{}
+	savedServers := map[string]bool{}
 	for _, m := range state.Members {
 		specs = append(specs, m.Spec)
 		seen[m.Spec.Server] = true
+		savedServers[m.Spec.Server] = true
 	}
 	for _, s := range c.configured {
 		if !seen[s.Server] {
@@ -253,6 +255,8 @@ func (c *Coordinator) inspect(ctx context.Context) ([]MemberState, error) {
 		if m.Spec.Server != s.Server || m.Spec.Selector == "" {
 			m.Spec = s
 		}
+		m = preserveAppliedFragments(m, state.Members)
+		m.Tracked = savedServers[m.Spec.Server]
 		out = append(out, m)
 	}
 	return out, nil
@@ -302,8 +306,10 @@ func specsOf(members []MemberState) []MemberSpec {
 	return out
 }
 func (c *Coordinator) fragments(ctx context.Context, members []MemberState) ([]PreparedMember, error) {
+	ordered := append([]MemberState(nil), members...)
+	sortMembers(ordered)
 	var out []PreparedMember
-	for _, m := range members {
+	for _, m := range ordered {
 		if m.Spec.Role != "overlay" {
 			continue
 		}
@@ -413,6 +419,11 @@ func (c *Coordinator) activate(ctx context.Context, specs []MemberSpec, prior []
 		}
 		return report, err
 	}
+	type appliedPair struct {
+		r RoutingFragment
+		d DNSFragment
+	}
+	egressApplied := map[string]appliedPair{}
 	orderSpecs(specs)
 	for _, spec := range specs {
 		if err := ctx.Err(); err != nil {
@@ -443,6 +454,10 @@ func (c *Coordinator) activate(ctx context.Context, specs []MemberSpec, prior []
 		if startErr != nil {
 			return fail(ProviderStartFailed, spec, startErr)
 		}
+		if spec.Role == "egress" {
+			egressApplied[spec.Server] = appliedPair{r: r, d: d}
+			setAppliedFragments(&m, r, d)
+		}
 		report.Members = append(report.Members, m)
 		if spec.Role == "overlay" {
 			emitter, ok := p.(FragmentProvider)
@@ -468,6 +483,11 @@ func (c *Coordinator) activate(ctx context.Context, specs []MemberSpec, prior []
 			return fail(ReadinessFailed, m.Spec, errors.New("provider is not active"))
 		}
 		live.Spec = m.Spec
+		if applied, ok := egressApplied[m.Spec.Server]; ok {
+			setAppliedFragments(&live, applied.r, applied.d)
+		} else if m.Spec.Role == "egress" && m.AppliedRouting != nil && m.AppliedDNS != nil && sameEgressInstance(live, m) {
+			setAppliedFragments(&live, *m.AppliedRouting, *m.AppliedDNS)
+		}
 		report.Members[i] = live
 	}
 	if err := c.save(report.Members); err != nil {
@@ -542,6 +562,9 @@ func (c *Coordinator) reconcile(ctx context.Context, member MemberState, peers [
 	r, d := MergeFragments(peers)
 	m, err := p.Reconcile(ctx, member.Spec, r, d)
 	m.Spec = member.Spec
+	if err == nil {
+		setAppliedFragments(&m, r, d)
+	}
 	return m, err
 }
 func (c *Coordinator) Up(ctx context.Context, selector string, opts UpOptions) (StackReport, error) {

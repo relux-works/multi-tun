@@ -4,8 +4,14 @@ package stack
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+// ErrStartOutcomeUnknown signals that a provider Start failure could not prove
+// whether a child process or helper session was left running. Callers must
+// persist the unresolved member and abort further failover attempts.
+var ErrStartOutcomeUnknown = errors.New("provider start outcome unknown")
 
 type ProviderKind string
 
@@ -45,15 +51,21 @@ type PreparedMember struct {
 	Payload   any `json:"-"`
 }
 type MemberState struct {
-	Spec      MemberSpec
-	Active    bool
-	Status    string
-	SessionID string
-	PID       int
-	Interface string
-	LogPath   string
-	PAC       string
-	Error     string
+	Spec           MemberSpec
+	Active         bool
+	Status         string
+	SessionID      string
+	PID            int
+	Interface      string
+	LogPath        string
+	PAC            string
+	Error          string
+	AppliedRouting *RoutingFragment `json:",omitempty"`
+	AppliedDNS     *DNSFragment     `json:",omitempty"`
+	FailoverFrom   string           `json:",omitempty"`
+	FailoverReason string           `json:",omitempty"`
+	FailoverAt     time.Time        `json:",omitempty"`
+	Tracked        bool             `json:"-"`
 }
 type TunnelProvider interface {
 	Kind() ProviderKind

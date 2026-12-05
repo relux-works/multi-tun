@@ -20,6 +20,11 @@ type ReconnectOptions struct {
 	// OnOverlayReconnected runs after an overlay tunnel reconnects without
 	// restarting the surviving egress tunnel (e.g. to trigger WebKit flush).
 	OnOverlayReconnected func(MemberState)
+	// ExpectedFailedSessionID pins egress failover to the specific failed
+	// session observed by the caller so a concurrently recovered egress is never stopped.
+	ExpectedFailedSessionID string
+	// FailoverReason records the concise failure trigger persisted on a failover egress.
+	FailoverReason string
 }
 
 // mergeActiveWithTrackedInactive preserves inactive/reconnecting sibling records
@@ -90,6 +95,8 @@ func (c *Coordinator) TrackedMembers(ctx context.Context) ([]MemberState, error)
 			if m.Spec.Server != s.Server || m.Spec.Selector == "" {
 				m.Spec = s
 			}
+			m = preserveAppliedFragments(m, state.Members)
+			m.Tracked = true
 			out = append(out, m)
 		}
 		return StackReport{State: stateFor(activeOnly(out)), Members: out}, nil
@@ -159,24 +166,36 @@ func (c *Coordinator) ReconnectMember(ctx context.Context, selector string, opts
 			return combined
 		}
 
-		// Capture prior overlay fragments before stopping/cleaning a degraded or
-		// crashed overlay so we can detect gateway rotation or interface/DNS drift.
+		if spec.Role == "egress" {
+			for _, m := range activeSiblings {
+				if m.Spec.Role == "egress" {
+					return failedReport(refusal(StackTunConflict, StateIdle, spec.Selector, fmt.Errorf("another egress %s is active", m.Spec.Selector)))
+				}
+			}
+		}
+
+		// Capture the overlay fragments currently applied to the surviving healthy
+		// egress before stopping/cleaning the target overlay. Trust ONLY the egress
+		// member's verified persisted AppliedRouting/AppliedDNS (which survives
+		// failed overlay reconnect attempts that cleared the overlay's own session
+		// file). If the egress has no verified baseline (e.g. externally restarted
+		// or legacy state file), leave hasPrevOverlay=false so reconciliation runs
+		// once to establish a verified baseline.
 		var prevOverlayFragments []PreparedMember
 		var hasPrevOverlay bool
 		if spec.Role == "overlay" {
-			var overlayCandidates []MemberState
-			for _, m := range activeSiblings {
-				if m.Spec.Role == "overlay" {
-					overlayCandidates = append(overlayCandidates, m)
+			egIdx := -1
+			for i, m := range activeSiblings {
+				if m.Spec.Role == "egress" && healthy(m) {
+					egIdx = i
+					break
 				}
 			}
-			if liveTarget != nil {
-				overlayCandidates = append(overlayCandidates, *liveTarget)
-			} else {
-				overlayCandidates = append(overlayCandidates, MemberState{Spec: spec})
-			}
-			if frags, ferr := c.fragments(ctx, overlayCandidates); ferr == nil {
-				prevOverlayFragments = frags
+			if egIdx >= 0 && activeSiblings[egIdx].AppliedRouting != nil && activeSiblings[egIdx].AppliedDNS != nil {
+				prevOverlayFragments = []PreparedMember{{
+					Routing: *cloneRoutingFragment(*activeSiblings[egIdx].AppliedRouting),
+					DNS:     *cloneDNSFragment(*activeSiblings[egIdx].AppliedDNS),
+				}}
 				hasPrevOverlay = true
 			}
 		}
@@ -300,6 +319,9 @@ func (c *Coordinator) ReconnectMember(ctx context.Context, selector string, opts
 			return failedReport(refusal(ReadinessFailed, StateVerifyingReadiness, spec.Selector, cause))
 		}
 		live.Spec = spec
+		if spec.Role == "egress" {
+			setAppliedFragments(&live, r, d)
+		}
 
 		// For an overlay reconnect, avoid disturbing the healthy egress sibling
 		// unless the overlay's live routing/DNS fragments actually changed
@@ -376,6 +398,75 @@ func hasAllRouteExcludes(peers []PreparedMember, required []string) bool {
 		}
 	}
 	return true
+}
+
+func cloneRoutingFragment(r RoutingFragment) *RoutingFragment {
+	return &RoutingFragment{
+		RouteExcludes:  append([]string(nil), r.RouteExcludes...),
+		IncludeRoutes:  append([]string(nil), r.IncludeRoutes...),
+		BypassSuffixes: append([]string(nil), r.BypassSuffixes...),
+		DirectProcess:  append([]string(nil), r.DirectProcess...),
+	}
+}
+
+func cloneDNSFragment(d DNSFragment) *DNSFragment {
+	return &DNSFragment{
+		Domains:       append([]string(nil), d.Domains...),
+		BypassDomains: append([]string(nil), d.BypassDomains...),
+		Nameservers:   append([]string(nil), d.Nameservers...),
+		SystemServers: append([]string(nil), d.SystemServers...),
+		Interface:     d.Interface,
+	}
+}
+
+func setAppliedFragments(m *MemberState, r RoutingFragment, d DNSFragment) {
+	if m == nil {
+		return
+	}
+	mr, md := MergeFragments([]PreparedMember{{Routing: r, DNS: d}})
+	m.AppliedRouting = cloneRoutingFragment(mr)
+	m.AppliedDNS = cloneDNSFragment(md)
+}
+
+func sameEgressInstance(live, prev MemberState) bool {
+	if live.Spec.Server != prev.Spec.Server || !live.Active || !prev.Active {
+		return false
+	}
+	hasIdentity := false
+	if live.SessionID != "" || prev.SessionID != "" {
+		if live.SessionID == "" || live.SessionID != prev.SessionID {
+			return false
+		}
+		hasIdentity = true
+	}
+	if live.PID > 0 || prev.PID > 0 {
+		if live.PID <= 0 || live.PID != prev.PID {
+			return false
+		}
+		hasIdentity = true
+	}
+	return hasIdentity
+}
+
+func preserveAppliedFragments(live MemberState, saved []MemberState) MemberState {
+	if live.Spec.Role != "egress" || !live.Active {
+		return live
+	}
+	for _, prev := range saved {
+		if !sameEgressInstance(live, prev) {
+			continue
+		}
+		if prev.AppliedRouting != nil && prev.AppliedDNS != nil {
+			setAppliedFragments(&live, *prev.AppliedRouting, *prev.AppliedDNS)
+		}
+		if prev.FailoverFrom != "" {
+			live.FailoverFrom = prev.FailoverFrom
+			live.FailoverReason = prev.FailoverReason
+			live.FailoverAt = prev.FailoverAt
+		}
+		return live
+	}
+	return live
 }
 
 func fragmentsMatch(a, b []PreparedMember) bool {

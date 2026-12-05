@@ -37,6 +37,7 @@ type startOptions struct {
 	outputPath      string
 	refresh         bool
 	refreshSet      bool
+	reuseActiveAWG  bool
 	match           *config.ProfileMatch
 	pick            string
 }
@@ -330,6 +331,10 @@ func usesVPNCoreHelper(launchMode string) bool {
 }
 
 func (a *App) runReconnect(args []string) int {
+	return a.runReconnectWithOptions(args, false)
+}
+
+func (a *App) runReconnectWithOptions(args []string, reuseActiveAWG bool) int {
 	fs := flag.NewFlagSet("reconnect", flag.ContinueOnError)
 	fs.SetOutput(a.stderr)
 
@@ -410,6 +415,7 @@ func (a *App) runReconnect(args []string) int {
 		outputPath:      *outputPath,
 		refresh:         *refresh,
 		refreshSet:      true,
+		reuseActiveAWG:  reuseActiveAWG,
 	}.withEffectiveSelection(selection))
 	if err != nil {
 		return refuseBeforeStop(err)
@@ -459,6 +465,13 @@ func (a *App) runReconnect(args []string) int {
 	}
 	started, err := startSessionFunc(cfg.CacheDir, prepared.target, prepared.profile, startOpts)
 	if err != nil {
+		if prepared.engine == config.EngineAWG && !errors.Is(err, session.ErrNothingStarted) {
+			if reasonCode := classifyAWGEndpointFailure(err); reasonCode != "" {
+				if failedEP := preparedAWGEndpoint(prepared); failedEP != "" {
+					_ = awg.MarkEndpointDead(cfg.CacheDir, failedEP, awgCooldownScope(prepared), reasonCode, awg.DefaultDeadEndpointCooldown, watchdogNowFunc())
+				}
+			}
+		}
 		fmt.Fprintf(a.stderr, "reconnect failed: %v\n", err)
 		// A failed start can still leave a replacement running or recorded (for
 		// example when its liveness is unknown). Stop whatever it left before
@@ -470,6 +483,12 @@ func (a *App) runReconnect(args []string) int {
 		}
 		a.restorePreviousSession(cfg, stoppedSessions, previousTarget, previousConfig, previousExisted)
 		return 1
+	}
+	if prepared.engine == config.EngineAWG {
+		if activeEP := preparedAWGEndpoint(prepared); activeEP != "" {
+			_ = awg.ClearEndpointCooldown(cfg.CacheDir, activeEP, watchdogNowFunc())
+		}
+		saveAWGLastKnownGood(cfg, prepared)
 	}
 
 	fmt.Fprintf(a.stdout, "reconnected vless-tun session %s\n", started.ID)
@@ -584,11 +603,14 @@ type preparedStart struct {
 	target            string
 	xrayTarget        string
 	awgTarget         string
+	awgRuntime        *awg.RuntimeConfig
+	sourceRef         string
 	sidecars          []session.SidecarOptions
 	renderOptions     singbox.RenderOptions
 	resolution        subscription.ProfileResolution
 	resolutionServer  string
 	resolutionAlias   string
+	routingFragment   *stack.RoutingFragment
 	snapshotFetchedAt *time.Time
 }
 
@@ -632,6 +654,13 @@ func (a *App) parseStartOptions(name string, args []string, refreshDefault bool)
 }
 
 func (a *App) prepareStart(cfg config.ProjectConfig, options startOptions) (preparedStart, error) {
+	return a.prepareStartContext(context.Background(), cfg, options)
+}
+
+func (a *App) prepareStartContext(ctx context.Context, cfg config.ProjectConfig, options startOptions) (preparedStart, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	snapshot, refreshed, err := a.loadStartSnapshot(cfg, effectiveStartRefresh(cfg, options))
 	if err != nil {
 		return preparedStart{}, err
@@ -652,7 +681,8 @@ func (a *App) prepareStart(cfg config.ProjectConfig, options startOptions) (prep
 		}
 		return preparedStart{}, formatProfileSelectionError(err, snapshot.Profiles, cfg.DefaultProfileSelector(), cfg.DefaultProfileTransport(), options, refreshed)
 	}
-	profile := resolution.Profile
+	selectedProfile := resolution.Profile
+	profile := selectedProfile
 
 	var renderOptions singbox.RenderOptions
 	if options.renderOptions != nil {
@@ -660,38 +690,58 @@ func (a *App) prepareStart(cfg config.ProjectConfig, options startOptions) (prep
 	} else {
 		renderOptions = resolveRenderOptionsCLI(cfg.NetworkMode())
 	}
-	if len(renderOptions.TunnelIdent) == 0 {
-		if srv := strings.TrimSpace(options.serverName); srv != "" {
-			if prof := strings.TrimSpace(options.configProfile); prof != "" {
-				renderOptions.TunnelIdent = append(renderOptions.TunnelIdent, srv+"/"+prof)
-			}
-			renderOptions.TunnelIdent = append(renderOptions.TunnelIdent, srv)
-		}
-		if strings.TrimSpace(profile.ID) != "" {
-			renderOptions.TunnelIdent = append(renderOptions.TunnelIdent, strings.TrimSpace(profile.ID))
-		}
-	}
 	target := cfg.SingboxConfigPath()
 	if options.outputPath != "" {
 		target = options.outputPath
 	}
 	engine := cfg.EngineType()
+	sourceRef := amneziaSourceRef(cfg)
 	var data []byte
 	var xrayData []byte
 	var xrayTarget string
 	var awgTarget string
 	var sidecars []session.SidecarOptions
 	var awgCfg *amnezia.AWGConfig
-	if cfg.SourceMode() == config.SourceModeAmnezia && (profile.Protocol == "amnezia-awg" || amnezia.IsGatewayCatalogProfile(profile)) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		profile, awgCfg, err = resolveAmneziaRuntime(ctx, cfg, profile)
-		if err != nil {
-			return preparedStart{}, err
+	var reusedAWGRuntime *awg.RuntimeConfig
+	var renderedAWGRuntime *awg.RuntimeConfig
+	if cfg.SourceMode() == config.SourceModeAmnezia && (selectedProfile.Protocol == "amnezia-awg" || amnezia.IsGatewayCatalogProfile(selectedProfile)) {
+		isAWGSelected := selectedProfile.Protocol == "amnezia-awg" || amnezia.GatewayServiceProtocol(selectedProfile) == "awg"
+		if engine != config.EngineXray && isAWGSelected {
+			if reusedProfile, reusedCfg, ok := tryReuseActiveAWGRuntime(cfg, selectedProfile, options); ok {
+				profile = reusedProfile
+				reusedAWGRuntime = reusedCfg
+				resolution.Profile = profile
+			}
 		}
-		resolution.Profile = profile
+		if reusedAWGRuntime == nil {
+			negCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			defer cancel()
+			eligibleCatalog := eligibleAWGCatalog(snapshot.Profiles, selectedProfile, options)
+			resolvedProfile, resolvedAWG, negErr := resolveAmneziaRuntimeWithCatalog(negCtx, cfg, selectedProfile, eligibleCatalog, options.serverName, options.configProfile)
+			if negErr != nil {
+				if isAWGSelected && isLKGEligibleNegotiateError(negErr) {
+					if lkgProfile, lkgCfg, ok := tryLoadLastKnownGoodAWGRuntime(cfg, selectedProfile, options, eligibleCatalog, sourceRef); ok {
+						profile = lkgProfile
+						reusedAWGRuntime = lkgCfg
+						negErr = nil
+					}
+				}
+				if negErr != nil {
+					return preparedStart{}, negErr
+				}
+			} else {
+				profile = resolvedProfile
+				awgCfg = resolvedAWG
+			}
+			resolution.Profile = profile
+		}
 	}
-	if awgCfg != nil {
+	// Construct TunnelIdent AFTER resolving the actual running/negotiated/LKG
+	// profile so fail_closed and DSL rules evaluate strictly against the active identity.
+	if len(renderOptions.TunnelIdent) == 0 {
+		renderOptions.TunnelIdent = buildTunnelIdent(options.serverName, options.configProfile, profile.ID)
+	}
+	if awgCfg != nil || reusedAWGRuntime != nil {
 		if engine == config.EngineXray {
 			return preparedStart{}, amnezia.NewRefusal(amnezia.CodeEngineUnavailable, "incompatible engine for amnezia-awg")
 		}
@@ -702,10 +752,18 @@ func (a *App) prepareStart(cfg config.ProjectConfig, options startOptions) (prep
 	switch engine {
 	case config.EngineAWG:
 		awgTarget = cfg.AWGConfigPath()
-		runtimeCfg, buildErr := buildAWGRuntimeConfig(cfg, awgCfg)
-		if buildErr != nil {
-			return preparedStart{}, buildErr
+		var runtimeCfg awg.RuntimeConfig
+		if reusedAWGRuntime != nil {
+			runtimeCfg = *reusedAWGRuntime
+		} else {
+			var buildErr error
+			runtimeCfg, buildErr = buildAWGRuntimeConfig(cfg, awgCfg)
+			if buildErr != nil {
+				return preparedStart{}, buildErr
+			}
 		}
+		rtCopy := runtimeCfg
+		renderedAWGRuntime = &rtCopy
 		data, err = singbox.RenderAWGFrontendWithOptions(cfg, profile, renderOptions)
 		if err != nil {
 			return preparedStart{}, err
@@ -764,11 +822,14 @@ func (a *App) prepareStart(cfg config.ProjectConfig, options startOptions) (prep
 		target:           target,
 		xrayTarget:       xrayTarget,
 		awgTarget:        awgTarget,
+		awgRuntime:       renderedAWGRuntime,
+		sourceRef:        sourceRef,
 		sidecars:         sidecars,
 		renderOptions:    renderOptions,
 		resolution:       resolution,
 		resolutionServer: options.serverName,
 		resolutionAlias:  options.configProfile,
+		routingFragment:  options.routingFragment,
 	}
 	if resolution.Matched && !snapshot.FetchedAt.IsZero() {
 		fetchedAt := snapshot.FetchedAt
@@ -1186,6 +1247,78 @@ func overlayDNSDomains(options singbox.RenderOptions) []string {
 	return append([]string(nil), options.OverlayDNS.Domains...)
 }
 
+// tryReuseActiveAWGRuntime returns the currently active session's validated
+// AWG RuntimeConfig during fragment-only reconciliation so route/DNS updates
+// never call NegotiateConfig() to mint a new keypair or switch server ports.
+func tryReuseActiveAWGRuntime(cfg config.ProjectConfig, profile model.Profile, options startOptions) (model.Profile, *awg.RuntimeConfig, bool) {
+	if !options.reuseActiveAWG {
+		return model.Profile{}, nil, false
+	}
+	current, _, alive, err := currentSessionStateForSelection(cfg.CacheDir, cfg.LaunchOrDefault())
+	if err != nil || !alive || current == nil || current.Engine != config.EngineAWG {
+		return model.Profile{}, nil, false
+	}
+	curServer := strings.TrimSpace(current.ResolvedServer)
+	curAlias := strings.TrimSpace(current.ResolvedAlias)
+	curProfileID := strings.TrimSpace(current.ProfileID)
+	if curServer == "" && curProfileID == "" {
+		return model.Profile{}, nil, false
+	}
+	if srv := strings.TrimSpace(options.serverName); srv != "" && curServer != "" && curServer != srv {
+		return model.Profile{}, nil, false
+	}
+	if alias := strings.TrimSpace(options.configProfile); alias != "" && curAlias != "" && curAlias != alias {
+		return model.Profile{}, nil, false
+	}
+	if pid := strings.TrimSpace(profile.ID); pid != "" && curProfileID != "" && curProfileID != pid {
+		sameAliasCountry := strings.TrimSpace(options.configProfile) != "" &&
+			curAlias == strings.TrimSpace(options.configProfile) &&
+			sameAmneziaProfileCountry(curProfileID, profile.CountryCode)
+		if !sameAliasCountry {
+			return model.Profile{}, nil, false
+		}
+	}
+	for _, sc := range current.Sidecars {
+		if sc.PID > 0 {
+			if scAlive, perr := session.ProcessAlive(sc.PID); perr == nil && !scAlive {
+				return model.Profile{}, nil, false
+			}
+		}
+	}
+	awgPath := cfg.AWGConfigPath()
+	runtimeCfg, err := awg.ReadPrivateRuntimeConfig(awgPath)
+	if err != nil {
+		return model.Profile{}, nil, false
+	}
+	if curEP := strings.TrimSpace(current.ProfileEndpoint); curEP != "" && curEP != strings.TrimSpace(runtimeCfg.Endpoint) {
+		// Reject mutable awg.json overwritten by an unrelated render.
+		return model.Profile{}, nil, false
+	}
+	if cfg.CacheDir != "" && awg.IsEndpointOnCooldown(cfg.CacheDir, runtimeCfg.Endpoint, watchdogNowFunc()) {
+		return model.Profile{}, nil, false
+	}
+	runtimeCfg.Listen = net.JoinHostPort(cfg.AWGSocksListen(), strconv.Itoa(cfg.AWGSocksPort()))
+	if err := awg.ValidateRuntimeConfig(runtimeCfg); err != nil {
+		return model.Profile{}, nil, false
+	}
+	epHost, epPortStr, err := net.SplitHostPort(runtimeCfg.Endpoint)
+	if err != nil || strings.TrimSpace(epHost) == "" {
+		return model.Profile{}, nil, false
+	}
+	epPort, err := strconv.Atoi(epPortStr)
+	if err != nil || epPort < 1 || epPort > 65535 {
+		return model.Profile{}, nil, false
+	}
+	profile.Host = epHost
+	profile.Port = epPort
+	profile.Protocol = "amnezia-awg"
+	profile.Network = "udp"
+	if profile.Name == "" && strings.TrimSpace(current.ProfileName) != "" {
+		profile.Name = strings.TrimSpace(current.ProfileName)
+	}
+	return profile, &runtimeCfg, true
+}
+
 func startupReadinessHostsForConfig(cfg config.ProjectConfig, activeTunnels []string) []string {
 	candidates := append(criticalDNSProbeHosts(cfg, 4, false), "cloudflare.com", "example.com")
 	seen := make(map[string]struct{}, len(candidates))
@@ -1280,7 +1413,7 @@ func (a *App) startPrepared(cfg config.ProjectConfig, prepared preparedStart) (s
 
 	a.applyFailClosedBeforeStart(cfg)
 	proxyProbeAddr, proxyProbeTarget := startupProxyProbeSpec(cfg, prepared.engine)
-	return startSessionFunc(cfg.CacheDir, prepared.target, prepared.profile, session.StartOptions{
+	startOpts := session.StartOptions{
 		Mode:                  cfg.NetworkMode(),
 		Engine:                prepared.engine,
 		BypassSuffixes:        cfg.BypassSuffixes(),
@@ -1302,5 +1435,333 @@ func (a *App) startPrepared(cfg config.ProjectConfig, prepared preparedStart) (s
 		ResolvedID:            prepared.resolvedID(),
 		ResolutionReason:      prepared.resolution.Reason,
 		SnapshotFetchedAt:     prepared.snapshotFetchedAt,
+	}
+	started, err := startSessionFunc(cfg.CacheDir, prepared.target, prepared.profile, startOpts)
+	if err == nil {
+		if prepared.engine == config.EngineAWG {
+			if activeEP := preparedAWGEndpoint(prepared); activeEP != "" {
+				_ = awg.ClearEndpointCooldown(cfg.CacheDir, activeEP, watchdogNowFunc())
+			}
+			saveAWGLastKnownGood(cfg, prepared)
+		}
+		return started, nil
+	}
+	if prepared.engine == config.EngineAWG {
+		now := watchdogNowFunc()
+		failedEP := preparedAWGEndpoint(prepared)
+		scope := awgCooldownScope(prepared)
+		if failedEP != "" && !errors.Is(err, session.ErrNothingStarted) {
+			if reasonCode := classifyAWGEndpointFailure(err); reasonCode != "" {
+				_ = awg.MarkEndpointDead(cfg.CacheDir, failedEP, scope, reasonCode, awg.DefaultDeadEndpointCooldown, now)
+			}
+		}
+		if cleanupErr := stopFailedReplacement(cfg.CacheDir, cfg.LaunchOrDefault(), started, err, 5*time.Second); cleanupErr == nil {
+			if lkgStarted, lkgErr, tried := a.tryStartLastKnownGoodAWG(cfg, prepared, startOpts, failedEP, scope, now); tried {
+				if lkgErr == nil {
+					return lkgStarted, nil
+				}
+				return lkgStarted, lkgErr
+			}
+		}
+	}
+	return started, err
+}
+
+func buildTunnelIdent(serverName, configProfile, profileID string) []string {
+	var idents []string
+	if srv := strings.TrimSpace(serverName); srv != "" {
+		if prof := strings.TrimSpace(configProfile); prof != "" {
+			idents = append(idents, srv+"/"+prof)
+		}
+		idents = append(idents, srv)
+	}
+	if pid := strings.TrimSpace(profileID); pid != "" {
+		idents = append(idents, pid)
+	}
+	return idents
+}
+
+// eligibleAWGCatalog constrains alternate gateway negotiation to profiles
+// admitted by the active matcher. Explicit-selector aliases return only the
+// explicitly selected profile so exclusions and selectors are never bypassed.
+func eligibleAWGCatalog(catalog []model.Profile, selected model.Profile, options startOptions) []model.Profile {
+	if options.match == nil {
+		return []model.Profile{selected}
+	}
+	match := subscriptionMatch(options.match)
+	out := []model.Profile{selected}
+	seen := map[string]bool{selected.ID: true}
+	for _, p := range catalog {
+		if seen[p.ID] {
+			continue
+		}
+		if _, err := subscription.ResolveProfileWithOptions([]model.Profile{p}, subscription.SelectOptions{
+			Match: match,
+			Pick:  "first",
+		}); err != nil {
+			continue
+		}
+		seen[p.ID] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+func isLKGEligibleNegotiateError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return amnezia.IsRefusalCode(err, amnezia.CodeGatewayError)
+}
+
+// classifyAWGEndpointFailure returns a bounded reason code ONLY for classified
+// remote-peer handshake or proxy dataplane readiness failures. Local launch,
+// permission, binary, helper refusal, or filesystem failures return "" so a
+// healthy remote endpoint is never poisoned on cooldown.
+func classifyAWGEndpointFailure(err error) string {
+	if err == nil {
+		return ""
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "handshake timeout"):
+		return "awg_handshake_timeout"
+	case strings.Contains(lower, "handshake stale"):
+		return "awg_handshake_stale"
+	case strings.Contains(lower, "proxy dataplane"), strings.Contains(lower, "proxy_dataplane"):
+		return "proxy_dataplane_unreachable"
+	case strings.Contains(lower, "socks5"), strings.Contains(lower, "startup readiness"), strings.Contains(lower, "did not resolve"):
+		return "startup_readiness_failed"
+	default:
+		return ""
+	}
+}
+
+func sameAmneziaProfileCountry(profileID, countryCode string) bool {
+	cc := strings.ToLower(strings.TrimSpace(countryCode))
+	if len(cc) != 2 {
+		return false
+	}
+	rest, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(profileID)), "amnezia-")
+	if !ok || len(rest) < 2 {
+		return false
+	}
+	prefix := rest
+	if cut, _, hasDash := strings.Cut(rest, "-"); hasDash {
+		prefix = cut
+	}
+	return prefix == cc
+}
+
+func lkgProfileAllowedByCatalog(lkgProfileID string, eligibleCatalog []model.Profile, options startOptions) bool {
+	if options.match == nil || strings.TrimSpace(lkgProfileID) == "" || len(eligibleCatalog) == 0 {
+		return true
+	}
+	for _, p := range eligibleCatalog {
+		if p.ID == lkgProfileID {
+			return true
+		}
+	}
+	return false
+}
+
+func tryLoadLastKnownGoodAWGRuntime(cfg config.ProjectConfig, selected model.Profile, options startOptions, eligibleCatalog []model.Profile, sourceRef string) (model.Profile, *awg.RuntimeConfig, bool) {
+	if strings.TrimSpace(cfg.CacheDir) == "" || cfg.EngineType() == config.EngineXray {
+		return model.Profile{}, nil, false
+	}
+	lkg, err := awg.LoadLastKnownGood(cfg.CacheDir, awg.LastKnownGoodQuery{
+		Server:      options.serverName,
+		Alias:       options.configProfile,
+		ProfileID:   selected.ID,
+		CountryCode: selected.CountryCode,
+		SourceRef:   sourceRef,
 	})
+	if err != nil {
+		return model.Profile{}, nil, false
+	}
+	if !lkgProfileAllowedByCatalog(lkg.ProfileID, eligibleCatalog, options) {
+		return model.Profile{}, nil, false
+	}
+	lkgEP := strings.TrimSpace(lkg.Runtime.Endpoint)
+	if lkgEP == "" || awg.IsEndpointOnCooldown(cfg.CacheDir, lkgEP, watchdogNowFunc()) {
+		return model.Profile{}, nil, false
+	}
+	lkg.Runtime.Listen = net.JoinHostPort(cfg.AWGSocksListen(), strconv.Itoa(cfg.AWGSocksPort()))
+	if err := awg.ValidateRuntimeConfig(lkg.Runtime); err != nil {
+		return model.Profile{}, nil, false
+	}
+	epHost, epPortStr, err := net.SplitHostPort(lkgEP)
+	if err != nil || strings.TrimSpace(epHost) == "" {
+		return model.Profile{}, nil, false
+	}
+	epPort, err := strconv.Atoi(epPortStr)
+	if err != nil || epPort < 1 || epPort > 65535 {
+		return model.Profile{}, nil, false
+	}
+	profile := buildLKGProfile(selected, lkg, epHost, epPort)
+	return profile, &lkg.Runtime, true
+}
+
+func buildLKGProfile(base model.Profile, lkg awg.LastKnownGoodRecord, epHost string, epPort int) model.Profile {
+	profile := base
+	if strings.TrimSpace(lkg.ProfileID) != "" {
+		profile.ID = strings.TrimSpace(lkg.ProfileID)
+	}
+	if strings.TrimSpace(lkg.ProfileName) != "" {
+		profile.Name = strings.TrimSpace(lkg.ProfileName)
+	}
+	if strings.TrimSpace(lkg.CountryCode) != "" {
+		profile.CountryCode = strings.TrimSpace(lkg.CountryCode)
+	}
+	if strings.TrimSpace(lkg.ServerCountryCode) != "" {
+		q := make(map[string]string, len(base.Query)+2)
+		for k, v := range base.Query {
+			q[k] = v
+		}
+		q["amnezia_server_country_code"] = strings.TrimSpace(lkg.ServerCountryCode)
+		profile.Query = q
+	}
+	profile.Host = epHost
+	profile.Port = epPort
+	profile.Protocol = "amnezia-awg"
+	profile.Network = "udp"
+	return profile
+}
+
+func preparedAWGEndpoint(prepared preparedStart) string {
+	if prepared.awgRuntime != nil && strings.TrimSpace(prepared.awgRuntime.Endpoint) != "" {
+		return strings.TrimSpace(prepared.awgRuntime.Endpoint)
+	}
+	if host := strings.TrimSpace(prepared.profile.Host); host != "" && prepared.profile.Port > 0 {
+		return net.JoinHostPort(host, strconv.Itoa(prepared.profile.Port))
+	}
+	if prepared.awgTarget != "" {
+		return awg.EndpointFromRuntimeFile(prepared.awgTarget)
+	}
+	return ""
+}
+
+func awgCooldownScope(prepared preparedStart) string {
+	srv := firstNonEmptyLocal(prepared.resolutionServer, prepared.resolvedServer())
+	alias := firstNonEmptyLocal(prepared.resolutionAlias, prepared.resolvedAlias())
+	if srv != "" && alias != "" {
+		return srv + "/" + alias
+	}
+	return firstNonEmptyLocal(alias, srv, amnezia.GatewayServerCountryCode(prepared.profile))
+}
+
+func saveAWGLastKnownGood(cfg config.ProjectConfig, prepared preparedStart) {
+	if prepared.engine != config.EngineAWG {
+		return
+	}
+	var rt awg.RuntimeConfig
+	if prepared.awgRuntime != nil {
+		rt = *prepared.awgRuntime
+	} else if strings.TrimSpace(prepared.awgTarget) != "" {
+		var err error
+		rt, err = awg.ReadPrivateRuntimeConfig(prepared.awgTarget)
+		if err != nil {
+			return
+		}
+	} else {
+		return
+	}
+	_ = awg.SaveLastKnownGood(cfg.CacheDir, awg.LastKnownGoodRecord{
+		Server:            firstNonEmptyLocal(prepared.resolutionServer, prepared.resolvedServer()),
+		Alias:             firstNonEmptyLocal(prepared.resolutionAlias, prepared.resolvedAlias()),
+		ProfileID:         prepared.profile.ID,
+		ProfileName:       prepared.profile.DisplayName(),
+		CountryCode:       prepared.profile.CountryCode,
+		ServerCountryCode: amnezia.GatewayServerCountryCode(prepared.profile),
+		SourceRef:         firstNonEmptyLocal(prepared.sourceRef, amneziaSourceRef(cfg)),
+		SavedAt:           watchdogNowFunc(),
+		Runtime:           rt,
+	})
+}
+
+func (a *App) tryStartLastKnownGoodAWG(cfg config.ProjectConfig, prepared preparedStart, startOpts session.StartOptions, failedEP, scope string, now time.Time) (session.CurrentSession, error, bool) {
+	if strings.TrimSpace(prepared.awgTarget) == "" || strings.TrimSpace(prepared.target) == "" {
+		return session.CurrentSession{}, nil, false
+	}
+	srv := firstNonEmptyLocal(prepared.resolutionServer, prepared.resolvedServer())
+	alias := firstNonEmptyLocal(prepared.resolutionAlias, prepared.resolvedAlias())
+	lkg, err := awg.LoadLastKnownGood(cfg.CacheDir, awg.LastKnownGoodQuery{
+		Server:      srv,
+		Alias:       alias,
+		ProfileID:   prepared.profile.ID,
+		CountryCode: prepared.profile.CountryCode,
+		SourceRef:   firstNonEmptyLocal(prepared.sourceRef, amneziaSourceRef(cfg)),
+	})
+	if err != nil {
+		return session.CurrentSession{}, nil, false
+	}
+	lkgEP := strings.TrimSpace(lkg.Runtime.Endpoint)
+	if lkgEP == "" || lkgEP == failedEP || awg.IsEndpointOnCooldown(cfg.CacheDir, lkgEP, now) {
+		return session.CurrentSession{}, nil, false
+	}
+	lkg.Runtime.Listen = net.JoinHostPort(cfg.AWGSocksListen(), strconv.Itoa(cfg.AWGSocksPort()))
+	if err := awg.ValidateRuntimeConfig(lkg.Runtime); err != nil {
+		return session.CurrentSession{}, nil, false
+	}
+	epHost, epPortStr, err := net.SplitHostPort(lkgEP)
+	if err != nil || strings.TrimSpace(epHost) == "" {
+		return session.CurrentSession{}, nil, false
+	}
+	epPort, err := strconv.Atoi(epPortStr)
+	if err != nil || epPort < 1 || epPort > 65535 {
+		return session.CurrentSession{}, nil, false
+	}
+	lkgProfile := buildLKGProfile(prepared.profile, lkg, epHost, epPort)
+	lkgRenderOptions := prepared.renderOptions
+	lkgRenderOptions.TunnelIdent = buildTunnelIdent(srv, alias, lkgProfile.ID)
+	lkgStartOpts := startOpts
+	lkgStartOpts.ReadinessHosts = startupReadinessHostsForConfig(cfg, lkgRenderOptions.TunnelIdent)
+	if prepared.resolution.Matched {
+		lkgStartOpts.ResolvedID = lkgProfile.ID
+		lkgStartOpts.ResolvedName = lkgProfile.DisplayName()
+	}
+
+	data, err := singbox.RenderAWGFrontendWithOptions(cfg, lkgProfile, lkgRenderOptions)
+	if err != nil {
+		return session.CurrentSession{}, nil, false
+	}
+	if prepared.routingFragment != nil {
+		var tunAddrs []string
+		data, tunAddrs, err = applyCoordinatedRouting(data, *prepared.routingFragment)
+		if err != nil {
+			return session.CurrentSession{}, nil, false
+		}
+		if len(tunAddrs) > 0 {
+			lkgStartOpts.TunAddresses = tunAddrs
+		}
+	}
+	snaps, snapErr := snapshotFiles(prepared.awgTarget, prepared.target)
+	if snapErr != nil {
+		return session.CurrentSession{}, nil, false
+	}
+	if err := awg.WriteRuntimeConfig(prepared.awgTarget, lkg.Runtime); err != nil {
+		_ = restoreFiles(snaps)
+		return session.CurrentSession{}, nil, false
+	}
+	if err := singbox.Write(prepared.target, data); err != nil {
+		_ = restoreFiles(snaps)
+		return session.CurrentSession{}, nil, false
+	}
+	lkgStarted, lkgErr := startSessionFunc(cfg.CacheDir, prepared.target, lkgProfile, lkgStartOpts)
+	if lkgErr != nil {
+		if !errors.Is(lkgErr, session.ErrNothingStarted) {
+			if reasonCode := classifyAWGEndpointFailure(lkgErr); reasonCode != "" {
+				_ = awg.MarkEndpointDead(cfg.CacheDir, lkgEP, scope, reasonCode, awg.DefaultDeadEndpointCooldown, now)
+			}
+		}
+		if cleanupErr := stopFailedReplacement(cfg.CacheDir, cfg.LaunchOrDefault(), lkgStarted, lkgErr, 5*time.Second); cleanupErr != nil {
+			return lkgStarted, errors.Join(lkgErr, cleanupErr), true
+		}
+		return lkgStarted, lkgErr, true
+	}
+	_ = awg.ClearEndpointCooldown(cfg.CacheDir, lkgEP, now)
+	if a != nil && a.stderr != nil {
+		fmt.Fprintf(a.stderr, "awg_lkg_rollback endpoint=%s profile=%s\n", lkgEP, lkgProfile.ID)
+	}
+	return lkgStarted, nil, true
 }

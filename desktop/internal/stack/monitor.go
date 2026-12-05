@@ -62,13 +62,17 @@ type MemberMonitorStatus struct {
 	LastDNSHealReason   string       `json:"last_dns_heal_reason,omitempty"`
 	LastReason          string       `json:"last_reason,omitempty"`
 	LastError           string       `json:"last_error,omitempty"`
+	FailoverFrom        string       `json:"failover_from,omitempty"`
+	FailoverReason      string       `json:"failover_reason,omitempty"`
+	FailoverAt          time.Time    `json:"failover_at,omitempty"`
 
-	currentBackoffDur time.Duration
-	logSessionID      string
-	logOffset         int64
-	sidecarLogSession string
-	sidecarLogOffset  int64
-	lastDNSProbeAt    time.Time
+	currentBackoffDur            time.Duration
+	consecutiveReconnectFailures int
+	logSessionID                 string
+	logOffset                    int64
+	sidecarLogSession            string
+	sidecarLogOffset             int64
+	lastDNSProbeAt               time.Time
 }
 
 // WatchdogSnapshot is persisted atomically (mode 0600) so `wave-tun watchdog status`
@@ -88,6 +92,12 @@ type MonitorCoordinator interface {
 	ReconnectMember(ctx context.Context, selector string, opts ReconnectOptions) (StackReport, error)
 }
 
+// FailoverCoordinator is optionally implemented by coordinators that support
+// automatic egress failover to an alternate configured egress tunnel.
+type FailoverCoordinator interface {
+	FailoverEgress(ctx context.Context, failedSelector, replacementSelector string, opts ReconnectOptions) (StackReport, error)
+}
+
 // MonitorOptions configures a per-tunnel health and auto-reconnect supervisor.
 type MonitorOptions struct {
 	Coordinator            MonitorCoordinator
@@ -95,10 +105,15 @@ type MonitorOptions struct {
 	StatePath              string
 	Policy                 func() MonitorPolicy
 	IsAutoReconnectEnabled func(selector string) bool
+	FailoverCandidates     func(failedSelector string) []string
+	FailoverThreshold      int
+	FailoverTickBudget     time.Duration
 	HealthCheck            func(ctx context.Context, member MemberState, cursor *LogCursor) HealthResult
 	SelfHeal               func(ctx context.Context, member MemberState, reason string) (SelfHealResult, error)
 	SelfHealCooldown       time.Duration
 	OnOverlayReconnected   func(MemberState)
+	OnReconnectStarting    func(member MemberState, reason string)
+	OnMemberHealthy        func(member MemberState)
 	Log                    io.Writer
 	Now                    func() time.Time
 	Jitter                 func(base, minD, maxD time.Duration) time.Duration
@@ -244,6 +259,17 @@ func (m *Monitor) CheckOnce(ctx context.Context) (bool, error) {
 		st.Kind = member.Spec.Kind
 		st.AutoReconnect = autoEnabled
 		st.LastCheckAt = now
+		// Sync durable failover provenance from active-stack.json so it survives
+		// watchdog restarts and clears automatically on manual replacement.
+		if member.FailoverFrom != "" {
+			st.FailoverFrom = member.FailoverFrom
+			st.FailoverReason = member.FailoverReason
+			st.FailoverAt = member.FailoverAt
+		} else if st.FailoverFrom != "" && member.Active && member.SessionID != "" && st.logSessionID != "" && st.logSessionID != member.SessionID {
+			st.FailoverFrom = ""
+			st.FailoverReason = ""
+			st.FailoverAt = time.Time{}
+		}
 		cursor = LogCursor{
 			SessionID:        st.logSessionID,
 			Offset:           st.logOffset,
@@ -334,6 +360,7 @@ func (m *Monitor) CheckOnce(ctx context.Context) (bool, error) {
 		if health.Healthy {
 			st.Healthy = true
 			st.ConsecutiveFailures = 0
+			st.consecutiveReconnectFailures = 0
 			if !partialResolvedKeepTunnel {
 				st.LastReason = ""
 				st.LastError = ""
@@ -391,9 +418,15 @@ func (m *Monitor) CheckOnce(ctx context.Context) (bool, error) {
 		}
 
 		if !shouldReconnect {
+			if health.Healthy && member.Active && m.opts.OnMemberHealthy != nil {
+				m.opts.OnMemberHealthy(member)
+			}
 			continue
 		}
 
+		if m.opts.OnReconnectStarting != nil {
+			m.opts.OnReconnectStarting(member, health.Reason)
+		}
 		m.logf("reconnect_attempt tunnel=%s role=%s attempt=%d reason=%q", selector, member.Spec.Role, attemptNum, health.Reason)
 		m.persistSnapshot(now)
 
@@ -420,6 +453,7 @@ func (m *Monitor) CheckOnce(ctx context.Context) (bool, error) {
 			st := m.ensureMemberStateLocked(member)
 			st.Healthy = true
 			st.ConsecutiveFailures = 0
+			st.consecutiveReconnectFailures = 0
 			st.ReconnectSuccesses++
 			successes := st.ReconnectSuccesses
 			st.LastReconnectAt = after
@@ -438,6 +472,126 @@ func (m *Monitor) CheckOnce(ctx context.Context) (bool, error) {
 			continue
 		}
 
+		m.mu.Lock()
+		st = m.ensureMemberStateLocked(member)
+		st.consecutiveReconnectFailures++
+		consecRecFails := st.consecutiveReconnectFailures
+		m.mu.Unlock()
+
+		failoverThreshold := m.opts.FailoverThreshold
+		if failoverThreshold <= 0 {
+			failoverThreshold = 2
+		}
+		if member.Spec.Role == "egress" && consecRecFails >= failoverThreshold && m.opts.FailoverCandidates != nil {
+			if foCoord, ok := m.opts.Coordinator.(FailoverCoordinator); ok {
+				candidates := m.opts.FailoverCandidates(selector)
+				budget := m.opts.FailoverTickBudget
+				if budget <= 0 {
+					budget = 45 * time.Second
+				}
+				foCtx, foCancel := context.WithTimeout(ctx, budget)
+				tried := 0
+				switched := false
+				stoppedExternally := false
+				for _, cand := range candidates {
+					cand = strings.TrimSpace(cand)
+					if cand == "" || strings.EqualFold(cand, selector) {
+						continue
+					}
+					if foCtx.Err() != nil {
+						m.logf("egress_failover_budget_exceeded from=%s tried=%d", selector, tried)
+						break
+					}
+					tried++
+					m.logf("egress_failover_attempt from=%s to=%s failures=%d reason=%q", selector, cand, consecRecFails, health.Reason)
+					foReport, foErr := foCoord.FailoverEgress(foCtx, selector, cand, ReconnectOptions{
+						RequireTracked:          true,
+						ForceStop:               true,
+						Timeout:                 15 * time.Second,
+						ExpectedFailedSessionID: member.SessionID,
+						FailoverReason:          health.Reason,
+					})
+					foAfter := m.opts.Now()
+					if foErr == nil && foReport.Verdict == VerdictClose {
+						// Either explicitly stopped or concurrently recovered under a new session.
+						m.mu.Lock()
+						delete(m.members, key)
+						m.mu.Unlock()
+						delete(seen, key)
+						m.logf("reconnect_skipped_untracked tunnel=%s", selector)
+						stoppedExternally = true
+						break
+					}
+					if foErr == nil {
+						var activeRepl MemberState
+						foundRepl := false
+						for _, rm := range foReport.Members {
+							if rm.Spec.Role == "egress" && rm.Active {
+								activeRepl = rm
+								foundRepl = true
+								break
+							}
+						}
+						if !foundRepl {
+							parsed, _ := ParseSelector(cand)
+							parsed.Role = "egress"
+							activeRepl = MemberState{Spec: parsed, Active: true}
+						}
+						newSel := CanonicalMemberSelector(activeRepl.Spec)
+						newKey := activeRepl.Spec.Server
+						newAuto := autoEnabled
+						if m.opts.IsAutoReconnectEnabled != nil {
+							newAuto = m.opts.IsAutoReconnectEnabled(newSel) || autoEnabled
+						}
+						m.mu.Lock()
+						if newKey != key {
+							delete(m.members, key)
+						}
+						m.members[newKey] = &MemberMonitorStatus{
+							Selector:        newSel,
+							Server:          activeRepl.Spec.Server,
+							Profile:         activeRepl.Spec.Profile,
+							Role:            "egress",
+							Kind:            activeRepl.Spec.Kind,
+							AutoReconnect:   newAuto,
+							Healthy:         true,
+							HealthySince:    foAfter,
+							LastCheckAt:     foAfter,
+							LastReconnectAt: foAfter,
+							FailoverFrom:    selector,
+							FailoverReason:  health.Reason,
+							FailoverAt:      foAfter,
+							logSessionID:    activeRepl.SessionID,
+						}
+						m.mu.Unlock()
+						if newKey != key {
+							delete(seen, key)
+						}
+						seen[newKey] = true
+						m.logf("egress_failover_ok from=%s to=%s reason=%q", selector, newSel, health.Reason)
+						switched = true
+						break
+					}
+					m.logf("egress_failover_candidate_failed from=%s to=%s err=%v", selector, cand, foErr)
+					var se *StackError
+					if errors.As(foErr, &se) && se.Code == RollbackFailed {
+						m.logf("egress_failover_aborted from=%s to=%s code=ROLLBACK_FAILED", selector, cand)
+						break
+					}
+				}
+				foCancel()
+				if switched || stoppedExternally {
+					continue
+				}
+				if tried > 0 {
+					m.logf("egress_failover_exhausted from=%s candidates=%d reason=%q", selector, tried, health.Reason)
+				}
+			}
+		}
+
+		// Re-sample clock after any failover attempts so candidate timeouts do not
+		// consume the next backoff window.
+		after = m.opts.Now()
 		m.mu.Lock()
 		st = m.ensureMemberStateLocked(member)
 		next := m.advanceBackoffLocked(st, policy)
@@ -465,11 +619,17 @@ func (m *Monitor) CheckOnce(ctx context.Context) (bool, error) {
 		}
 	}
 
-	// Prune tunnels that were explicitly stopped via `wave-tun down` / `stop`.
+	// Prune tunnels that were explicitly stopped via `wave-tun down` / `stop`
+	// and compute idle state strictly from the final tracked member set.
+	anyAutoReconnect = false
 	m.mu.Lock()
-	for key := range m.members {
+	for key, st := range m.members {
 		if !seen[key] {
 			delete(m.members, key)
+			continue
+		}
+		if st.AutoReconnect {
+			anyAutoReconnect = true
 		}
 	}
 	m.mu.Unlock()

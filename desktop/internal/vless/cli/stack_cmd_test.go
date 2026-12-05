@@ -3,17 +3,22 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/relux-works/wave-tun/desktop/internal/anyconnect/openconnectcfg"
 	"github.com/relux-works/wave-tun/desktop/internal/stack"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/amnezia"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/awg"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
@@ -251,5 +256,254 @@ func TestStackPreparationPreservesPreviousRenderAndUsesExplicitFragments(t *test
 		if !bytes.Contains(candidate, []byte(want)) {
 			t.Fatalf("candidate lost explicit fragment %s", want)
 		}
+	}
+}
+
+type trapRoundTripper struct {
+	calls atomic.Int64
+}
+
+func (tr *trapRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	tr.calls.Add(1)
+	return nil, io.ErrUnexpectedEOF
+}
+
+func TestReconcileStackTUNReusesActiveAWGConfigWithoutNegotiate(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(dir, "cache")
+	amneziaCache := filepath.Join(cacheDir, "amnezia")
+	singboxPath := filepath.Join(dir, "sing-box_amnezia.json")
+	awgPath := filepath.Join(dir, "awg_amnezia.json")
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.MkdirAll(amneziaCache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write a valid 0600 active AWG runtime config pinned on synthetic endpoint :51820.
+	key := func(b byte) string { return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32)) }
+	activeAWG := awg.RuntimeConfig{
+		Listen:              "127.0.0.1:20809",
+		MTU:                 1280,
+		Addresses:           []string{"10.8.1.2/32"},
+		DNS:                 []string{"1.1.1.1", "8.8.4.4"},
+		Endpoint:            "198.51.100.10:51820",
+		PrivateKey:          key(1),
+		PublicKey:           key(2),
+		PresharedKey:        key(3),
+		AllowedIPs:          []string{"0.0.0.0/0", "::/0"},
+		PersistentKeepalive: "25",
+		Jc:                  4,
+		Jmin:                40,
+		Jmax:                70,
+		S1:                  10,
+		S2:                  20,
+		S3:                  30,
+		S4:                  40,
+		H1:                  "100-200",
+		H2:                  "300",
+		H3:                  "400",
+		H4:                  "500",
+	}
+	if err := awg.WriteRuntimeConfig(awgPath, activeAWG); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(singboxPath, []byte(`{"previous":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed catalog cache with Amnezia Premium v2 gateway profile.
+	catalogProfile := model.Profile{
+		ID:          "amnezia-us-west",
+		Name:        "USA West",
+		CountryCode: "US",
+		Protocol:    "amnezia-awg",
+		Network:     "udp",
+		Query: map[string]string{
+			"amnezia_gateway":             "v2",
+			"amnezia_server_country_code": "us-west",
+			"amnezia_service_protocol":    "awg",
+		},
+	}
+	if err := subscription.SaveCache(amneziaCache, subscription.CacheSnapshot{
+		SourceURL:     "keychain://wave-tun/amnezia/key",
+		SourceMode:    config.SourceModeAmnezia,
+		FetchedAt:     time.Now().UTC(),
+		PayloadFormat: "amnezia-premium-v2",
+		Profiles:      []model.Profile{catalogProfile},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, cfg := stackCLIConfig(t)
+	cfg.CacheDir = cacheDir
+	cfg.Network.Mode = config.RenderModeTun
+	cfg.Servers = map[string]config.ServerConfig{
+		"amnezia": {
+			Source: config.SourceConfig{
+				Mode: config.SourceModeAmnezia,
+				Auth: &config.SourceAuthConfig{Mode: "keychain", Record: "amnezia/key"},
+			},
+			CacheDir: amneziaCache,
+			Artifacts: &config.ArtifactsConfig{
+				SingboxConfigPath: singboxPath,
+				AWGConfigPath:     awgPath,
+			},
+			Engine: &config.EngineConfig{Type: config.EngineSingbox},
+			Profiles: map[string]config.ProfileConfig{
+				"us":      {Selector: "amnezia-us-west"},
+				"us-east": {Selector: "amnezia-us-east"},
+			},
+		},
+	}
+	cfgData, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, cfgData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stub hooks: trap Amnezia gateway HTTP calls so any NegotiateConfig attempt fails.
+	trap := &trapRoundTripper{}
+	prevGW := amneziaGatewayClientFunc
+	prevLookup := lookPathFunc
+	prevLaunch := resolveLaunchModeCLI
+	prevCur := currentSessionStateForSelection
+	prevAWGExe := awgSidecarExecutableFunc
+	prevStop := stopCurrentSessionFunc
+	prevStart := startSessionFunc
+	t.Cleanup(func() {
+		amneziaGatewayClientFunc = prevGW
+		lookPathFunc = prevLookup
+		resolveLaunchModeCLI = prevLaunch
+		currentSessionStateForSelection = prevCur
+		awgSidecarExecutableFunc = prevAWGExe
+		stopCurrentSessionFunc = prevStop
+		startSessionFunc = prevStart
+	})
+	amneziaGatewayClientFunc = func() *amnezia.GatewayClient {
+		return &amnezia.GatewayClient{
+			Endpoint:            "https://gateway.example.invalid/",
+			HTTPClient:          &http.Client{Transport: trap},
+			S3PrimaryEndpoints:  []string{},
+			S3FallbackEndpoints: []string{},
+		}
+	}
+	lookPathFunc = func(string) (string, error) { return "/fake/sing-box", nil }
+	resolveLaunchModeCLI = func(string, config.PrivilegedLaunchConfig) (string, error) { return config.LaunchModeDirect, nil }
+	awgSidecarExecutableFunc = func() (string, error) { return "/fake/wave-tun", nil }
+
+	activeSess := &session.CurrentSession{
+		ID:              "20261201T122319Z",
+		PID:             4242,
+		Engine:          config.EngineAWG,
+		InterfaceName:   "utun233",
+		ConfigPath:      singboxPath,
+		ProfileID:       "amnezia-us-west",
+		ProfileName:     "USA West",
+		ProfileEndpoint: "198.51.100.10:51820",
+		ResolvedServer:  "amnezia",
+		ResolvedAlias:   "us",
+	}
+	sessAlive := true
+	currentSessionStateForSelection = func(string, config.PrivilegedLaunchConfig) (*session.CurrentSession, string, bool, error) {
+		if !sessAlive {
+			return nil, "inactive", false, nil
+		}
+		cp := *activeSess
+		return &cp, "active", true, nil
+	}
+	stopCurrentSessionFunc = func(string, config.PrivilegedLaunchConfig, bool, time.Duration) (*session.CurrentSession, string, error) {
+		cp := *activeSess
+		return &cp, "stopped", nil
+	}
+	var startedProfile model.Profile
+	startSessionFunc = func(dir, configPath string, profile model.Profile, options session.StartOptions) (session.CurrentSession, error) {
+		startedProfile = profile
+		return session.CurrentSession{
+			ID:            "20261205T122734Z",
+			PID:           4243,
+			Engine:        options.Engine,
+			InterfaceName: "utun233",
+			ConfigPath:    configPath,
+		}, nil
+	}
+
+	// 1. Positive: reconcileStackTUN with drifted overlay fragments reuses active :51820 AWG config
+	// and NEVER invokes NegotiateConfig().
+	spec := stack.MemberSpec{Selector: "amnezia/us", Server: "amnezia", Profile: "us", Kind: stack.ProviderAmneziaAWG, Role: "egress"}
+	st, err := New(io.Discard, io.Discard).reconcileStackTUN(
+		context.Background(), cfg, cfgPath, spec,
+		stack.RoutingFragment{RouteExcludes: []string{"203.0.113.55/32"}, DirectProcess: []string{"openconnect"}},
+		stack.DNSFragment{Domains: []string{"corp.example.invalid"}, Nameservers: []string{"10.20.0.99"}, Interface: "utun8"},
+	)
+	if err != nil {
+		t.Fatalf("reconcileStackTUN() error = %v", err)
+	}
+	if !st.Active || st.Status != "active" {
+		t.Fatalf("unexpected reconciled member state: %+v", st)
+	}
+	if trap.calls.Load() != 0 {
+		t.Fatalf("NegotiateConfig gateway called %d times during fragment reconcile, want 0", trap.calls.Load())
+	}
+	if startedProfile.Host != "198.51.100.10" || startedProfile.Port != 51820 {
+		t.Fatalf("reconciled profile endpoint = %s:%d, want preserved 198.51.100.10:51820", startedProfile.Host, startedProfile.Port)
+	}
+	gotAWG, err := awg.ReadRuntimeConfig(awgPath)
+	if err != nil {
+		t.Fatalf("ReadRuntimeConfig() error = %v", err)
+	}
+	if gotAWG.Endpoint != "198.51.100.10:51820" || gotAWG.PrivateKey != activeAWG.PrivateKey || gotAWG.PublicKey != activeAWG.PublicKey {
+		t.Fatalf("AWG config mutated during reconcile: got endpoint=%s", gotAWG.Endpoint)
+	}
+	gotSingbox, err := os.ReadFile(singboxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"198.51.100.10/32", "203.0.113.55/32", "corp.example.invalid", "10.20.0.99", "utun8"} {
+		if !bytes.Contains(gotSingbox, []byte(want)) {
+			t.Fatalf("reconciled sing-box config missing %q", want)
+		}
+	}
+
+	// 2. Negative controls for tryReuseActiveAWGRuntime:
+	eff, _, err := cfg.Effective(config.SelectionOptions{Server: "amnezia", Profile: "us"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// (a) Non-reconcile start/recovery (reuseActiveAWG=false) must NOT reuse.
+	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: false}); ok {
+		t.Fatal("tryReuseActiveAWGRuntime must return false when reuseActiveAWG=false")
+	}
+	// (b) Different profile alias must NOT reuse.
+	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us-east", reuseActiveAWG: true}); ok {
+		t.Fatal("tryReuseActiveAWGRuntime must refuse alias mismatch")
+	}
+	// (c) Dead session must NOT reuse.
+	sessAlive = false
+	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: true}); ok {
+		t.Fatal("tryReuseActiveAWGRuntime must refuse inactive session")
+	}
+	sessAlive = true
+	// (d) Endpoint mismatch between live session and overwritten awg.json must NOT reuse.
+	activeSess.ProfileEndpoint = "198.51.100.99:51829"
+	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: true}); ok {
+		t.Fatal("tryReuseActiveAWGRuntime must refuse mismatched session vs awg.json endpoint")
+	}
+	activeSess.ProfileEndpoint = "198.51.100.10:51820"
+	// (e) Endpoint on dead-endpoint cooldown must NOT reuse.
+	if err := awg.MarkEndpointDead(eff.CacheDir, "198.51.100.10:51820", "amnezia/us", "handshake_timeout", time.Hour, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: true}); ok {
+		t.Fatal("tryReuseActiveAWGRuntime must refuse endpoint on cooldown")
+	}
+	_ = awg.ClearEndpointCooldown(eff.CacheDir, "198.51.100.10:51820", time.Now().UTC())
+	// (f) World-readable AWG config permissions must NOT be reused.
+	if err := os.Chmod(awgPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: true}); ok {
+		t.Fatal("tryReuseActiveAWGRuntime must refuse non-0600 AWG config file")
 	}
 }

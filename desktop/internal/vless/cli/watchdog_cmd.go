@@ -23,6 +23,7 @@ import (
 
 	"github.com/relux-works/wave-tun/desktop/internal/processidentity"
 	"github.com/relux-works/wave-tun/desktop/internal/stack"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/awg"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
 )
@@ -67,7 +68,8 @@ var (
 	watchdogProxyProbeFunc = func(ctx context.Context, proxyAddr, targetAddr string) error {
 		return session.ProbeSOCKS5TCPWithDialer(ctx, watchdogDialContextFunc, proxyAddr, targetAddr)
 	}
-	watchdogHealSystemDNSFunc = session.HealSystemDNSHandoff
+	watchdogHealSystemDNSFunc     = session.HealSystemDNSHandoff
+	watchdogHasPhysicalUplinkFunc = hasPhysicalUplink
 )
 
 func watchdogPIDPath(cacheDir string) string {
@@ -119,6 +121,140 @@ func (r *reloadingMonitorCoordinator) ReconnectMember(ctx context.Context, selec
 		return stack.StackReport{}, err
 	}
 	return coord.ReconnectMember(ctx, selector, opts)
+}
+
+func (r *reloadingMonitorCoordinator) FailoverEgress(ctx context.Context, failedSelector, replacementSelector string, opts stack.ReconnectOptions) (stack.StackReport, error) {
+	// Reload config once and fail closed on load error; revalidate replacement
+	// against the live fail_closed.allowed_tunnels policy before stopping anything.
+	liveCfg, err := loadConfig(r.configPath)
+	if err != nil {
+		return stack.StackReport{Verdict: stack.VerdictRefuse}, fmt.Errorf("reload config for failover policy check: %w", err)
+	}
+	allowed := egressFailoverCandidates(liveCfg, failedSelector)
+	permitted := false
+	for _, cand := range allowed {
+		if strings.EqualFold(cand, strings.TrimSpace(replacementSelector)) {
+			permitted = true
+			break
+		}
+	}
+	if !permitted {
+		return stack.StackReport{Verdict: stack.VerdictRefuse}, fmt.Errorf("failover candidate %s is not permitted by fail_closed.allowed_tunnels", replacementSelector)
+	}
+	coord, err := r.app.buildStackCoordinator(liveCfg, r.fallbackPath, false)
+	if err != nil {
+		return stack.StackReport{}, err
+	}
+	return coord.FailoverEgress(ctx, failedSelector, replacementSelector, opts)
+}
+
+// egressFailoverCandidates returns ordered alternate configured egress selectors
+// from fail_closed.allowed_tunnels (only when fail_closed.enabled is true),
+// accepting server/profile, server-profile, bare server, and server-prefixed
+// profile IDs while excluding failedSelector and overlays, and preferring
+// same-country candidates ahead of cross-country candidates.
+func egressFailoverCandidates(cfg config.ProjectConfig, failedSelector string) []string {
+	policy, err := cfg.FailClosedPolicy()
+	if err != nil || !policy.Enabled || len(policy.AllowedTunnels) == 0 {
+		return nil
+	}
+	failedCanonical, failedCountry := resolveFailoverTarget(cfg, failedSelector)
+	seen := map[string]bool{}
+	if failedCanonical != "" {
+		seen[strings.ToLower(failedCanonical)] = true
+	}
+	var sameCountry, otherCountry []string
+	for _, raw := range policy.AllowedTunnels {
+		cand, candCountry := resolveFailoverTarget(cfg, raw)
+		if cand == "" {
+			continue
+		}
+		lower := strings.ToLower(cand)
+		if seen[lower] {
+			continue
+		}
+		seen[lower] = true
+		if failedCountry != "" && candCountry != "" && strings.EqualFold(failedCountry, candCountry) {
+			sameCountry = append(sameCountry, cand)
+		} else {
+			otherCountry = append(otherCountry, cand)
+		}
+	}
+	return append(sameCountry, otherCountry...)
+}
+
+func resolveFailoverTarget(cfg config.ProjectConfig, raw string) (string, string) {
+	token := strings.TrimSpace(raw)
+	if token == "" {
+		return "", ""
+	}
+	trySelection := func(server, profile string) (string, string) {
+		srv, ok := cfg.Servers[server]
+		if !ok || isOpenConnectServerCLI(srv) {
+			return "", ""
+		}
+		_, sel, err := cfg.Effective(config.SelectionOptions{Server: server, Profile: profile})
+		if err != nil {
+			return "", ""
+		}
+		canon := sel.Server
+		if sel.Profile != "" {
+			canon += "/" + sel.Profile
+		}
+		country := inferProfileCountry(srv.Profiles[sel.Profile], sel.Profile)
+		return canon, country
+	}
+	// 1. Direct "server/profile" or bare "server".
+	if parsed, err := stack.ParseSelector(token); err == nil {
+		if canon, cc := trySelection(parsed.Server, parsed.Profile); canon != "" {
+			return canon, cc
+		}
+	}
+	// 2. Dashed form "server-profile" or configured server-prefixed profile selector (e.g. "amnezia-us-west").
+	lowerTok := strings.ToLower(token)
+	srvNames := make([]string, 0, len(cfg.Servers))
+	for name := range cfg.Servers {
+		srvNames = append(srvNames, name)
+	}
+	sort.Strings(srvNames)
+	for _, srvName := range srvNames {
+		srv := cfg.Servers[srvName]
+		if isOpenConnectServerCLI(srv) {
+			continue
+		}
+		srvLower := strings.ToLower(srvName)
+		profNames := make([]string, 0, len(srv.Profiles))
+		for p := range srv.Profiles {
+			profNames = append(profNames, p)
+		}
+		sort.Strings(profNames)
+		for _, profName := range profNames {
+			prof := srv.Profiles[profName]
+			if lowerTok == srvLower+"-"+strings.ToLower(profName) ||
+				lowerTok == srvLower+"/"+strings.ToLower(profName) ||
+				(strings.TrimSpace(prof.Selector) != "" && strings.EqualFold(prof.Selector, token)) ||
+				(strings.TrimSpace(prof.ProfileSelector) != "" && strings.EqualFold(prof.ProfileSelector, token)) {
+				if canon, cc := trySelection(srvName, profName); canon != "" {
+					return canon, cc
+				}
+			}
+		}
+	}
+	return "", ""
+}
+
+func inferProfileCountry(prof config.ProfileConfig, alias string) string {
+	if prof.Match != nil && len(strings.TrimSpace(prof.Match.Country)) == 2 {
+		return strings.ToUpper(strings.TrimSpace(prof.Match.Country))
+	}
+	a := strings.TrimSpace(alias)
+	if len(a) == 2 {
+		return strings.ToUpper(a)
+	}
+	if prefix, _, ok := strings.Cut(a, "-"); ok && len(prefix) == 2 {
+		return strings.ToUpper(prefix)
+	}
+	return ""
 }
 
 func (a *App) runWatchdog(args []string) int {
@@ -183,12 +319,16 @@ func (a *App) runWatchdog(args []string) int {
 					backoff = m.CurrentBackoff
 				}
 				if m.DNSHealAttempts > 0 {
-					fmt.Fprintf(a.stdout, "  %-22s auto_reconnect=%-5t healthy=%-5t failures=%d reconnects=%d/%d dns_heals=%d/%d backoff=%s\n",
+					fmt.Fprintf(a.stdout, "  %-22s auto_reconnect=%-5t healthy=%-5t failures=%d reconnects=%d/%d dns_heals=%d/%d backoff=%s",
 						m.Selector, m.AutoReconnect, m.Healthy, m.ConsecutiveFailures, m.ReconnectSuccesses, m.ReconnectAttempts, m.DNSHealSuccesses, m.DNSHealAttempts, backoff)
 				} else {
-					fmt.Fprintf(a.stdout, "  %-22s auto_reconnect=%-5t healthy=%-5t failures=%d reconnects=%d/%d backoff=%s\n",
+					fmt.Fprintf(a.stdout, "  %-22s auto_reconnect=%-5t healthy=%-5t failures=%d reconnects=%d/%d backoff=%s",
 						m.Selector, m.AutoReconnect, m.Healthy, m.ConsecutiveFailures, m.ReconnectSuccesses, m.ReconnectAttempts, backoff)
 				}
+				if from := strings.TrimSpace(m.FailoverFrom); from != "" {
+					fmt.Fprintf(a.stdout, " failover_from=%s", from)
+				}
+				fmt.Fprintln(a.stdout)
 			}
 		}
 		return 0
@@ -379,6 +519,13 @@ func (a *App) runWatchdogLoop(args []string, daemonMode bool) int {
 			}
 			return enabled
 		},
+		FailoverCandidates: func(failedSelector string) []string {
+			liveCfg, lerr := loadConfig(resolvedPath)
+			if lerr != nil {
+				liveCfg = cfg
+			}
+			return egressFailoverCandidates(liveCfg, failedSelector)
+		},
 		HealthCheck: func(ctx context.Context, member stack.MemberState, cursor *stack.LogCursor) stack.HealthResult {
 			liveCfg, lerr := loadConfig(resolvedPath)
 			if lerr != nil {
@@ -403,6 +550,20 @@ func (a *App) runWatchdogLoop(args []string, daemonMode bool) int {
 				// the live inode openconnect holds open for its session log.
 				session.FlushWebKitNetworking(member.LogPath, 0)
 			}
+		},
+		OnReconnectStarting: func(member stack.MemberState, reason string) {
+			liveCfg, lerr := loadConfig(resolvedPath)
+			if lerr != nil {
+				liveCfg = cfg
+			}
+			markMemberAWGEndpointDeadIfClassified(liveCfg, member, reason)
+		},
+		OnMemberHealthy: func(member stack.MemberState) {
+			liveCfg, lerr := loadConfig(resolvedPath)
+			if lerr != nil {
+				liveCfg = cfg
+			}
+			clearMemberAWGEndpointCooldown(liveCfg, member)
 		},
 	})
 
@@ -554,6 +715,134 @@ func checkTunnelMemberHealth(ctx context.Context, cfg config.ProjectConfig, memb
 	return stack.HealthResult{Healthy: true}
 }
 
+func hasPhysicalUplink() bool {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return true
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(iface.Name))
+		if strings.HasPrefix(name, "utun") || strings.HasPrefix(name, "tun") || strings.HasPrefix(name, "lo") || strings.HasPrefix(name, "awdl") || strings.HasPrefix(name, "llw") {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if ip == nil {
+				continue
+			}
+			if addr, ok := netip.AddrFromSlice(ip); ok {
+				u := addr.Unmap()
+				if !u.IsLoopback() && !u.IsLinkLocalUnicast() && !u.IsUnspecified() {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func markMemberAWGEndpointDeadIfClassified(cfg config.ProjectConfig, member stack.MemberState, reason string) {
+	if member.Spec.Role != "egress" {
+		return
+	}
+	reasonCode := ""
+	switch {
+	case strings.HasPrefix(reason, "sidecar_log:"):
+		reasonCode = "sidecar_log_handshake"
+	case strings.HasPrefix(reason, "proxy_dataplane_unreachable:"):
+		if watchdogHasPhysicalUplinkFunc != nil && !watchdogHasPhysicalUplinkFunc() {
+			return
+		}
+		reasonCode = "proxy_dataplane_unreachable"
+	default:
+		return
+	}
+	effective, _, err := cfg.Effective(config.SelectionOptions{
+		Server:              member.Spec.Server,
+		Profile:             member.Spec.Profile,
+		AllowMissingProfile: true,
+	})
+	if err != nil {
+		return
+	}
+	cur, err := session.LoadCurrent(effective.CacheDir)
+	if err != nil {
+		return
+	}
+	if member.SessionID != "" && cur.ID != member.SessionID {
+		return
+	}
+	engineType := effective.EngineType()
+	if strings.TrimSpace(cur.Engine) != "" {
+		engineType = cur.Engine
+	}
+	if engineType != config.EngineAWG {
+		return
+	}
+	markActiveAWGEndpointDead(effective, cur, reasonCode)
+}
+
+func clearMemberAWGEndpointCooldown(cfg config.ProjectConfig, member stack.MemberState) {
+	if member.Spec.Role != "egress" {
+		return
+	}
+	effective, _, err := cfg.Effective(config.SelectionOptions{
+		Server:              member.Spec.Server,
+		Profile:             member.Spec.Profile,
+		AllowMissingProfile: true,
+	})
+	if err != nil {
+		return
+	}
+	cur, err := session.LoadCurrent(effective.CacheDir)
+	if err != nil {
+		return
+	}
+	if member.SessionID != "" && cur.ID != member.SessionID {
+		return
+	}
+	if strings.TrimSpace(cur.Engine) != config.EngineAWG && effective.EngineType() != config.EngineAWG {
+		return
+	}
+	ep := strings.TrimSpace(cur.ProfileEndpoint)
+	if ep == "" {
+		ep = awg.EndpointFromRuntimeFile(effective.AWGConfigPath())
+	}
+	if ep != "" {
+		_ = awg.ClearEndpointCooldown(effective.CacheDir, ep, watchdogNowFunc())
+	}
+}
+
+func markActiveAWGEndpointDead(effective config.ProjectConfig, cur session.CurrentSession, reason string) {
+	// Prefer the session-bound ProfileEndpoint so an unrelated concurrent `render`
+	// overwriting awg.json never poisons a different endpoint.
+	endpoint := strings.TrimSpace(cur.ProfileEndpoint)
+	if endpoint == "" {
+		endpoint = awg.EndpointFromRuntimeFile(effective.AWGConfigPath())
+	}
+	if endpoint == "" {
+		return
+	}
+	scope := firstNonEmptyLocal(cur.ResolvedServer+"/"+cur.ResolvedAlias, cur.ResolvedAlias, cur.ResolvedServer)
+	if cur.ResolvedServer == "" || cur.ResolvedAlias == "" {
+		scope = firstNonEmptyLocal(cur.ResolvedAlias, cur.ResolvedServer)
+	}
+	_ = awg.MarkEndpointDead(effective.CacheDir, endpoint, scope, reason, awg.DefaultDeadEndpointCooldown, watchdogNowFunc())
+}
+
 func normalizeDNSIPv4List(values []string) []string {
 	seen := make(map[string]struct{}, len(values))
 	out := make([]string, 0, len(values))
@@ -658,26 +947,33 @@ func checkEgressSystemDNSHealth(ctx context.Context, effective config.ProjectCon
 		return watchdogProxyProbeFunc(pctx, socksAddr, proxyTarget)
 	}
 
-	if watchdogResolveIPFunc == nil {
-		if perr := probeSidecarProxy(); perr != nil {
+	proxyFailureResult := func() stack.HealthResult {
+		if watchdogHasPhysicalUplinkFunc != nil && !watchdogHasPhysicalUplinkFunc() {
 			return stack.HealthResult{
 				Healthy:      false,
 				Immediate:    false,
 				SelfHealable: false,
-				Reason:       "proxy_dataplane_unreachable:" + socksAddr + "->" + proxyTarget,
+				Reason:       "uplink_offline",
 			}
+		}
+		return stack.HealthResult{
+			Healthy:      false,
+			Immediate:    false,
+			SelfHealable: false,
+			Reason:       "proxy_dataplane_unreachable:" + socksAddr + "->" + proxyTarget,
+		}
+	}
+
+	if watchdogResolveIPFunc == nil {
+		if perr := probeSidecarProxy(); perr != nil {
+			return proxyFailureResult()
 		}
 		return stack.HealthResult{Healthy: true}
 	}
 	hosts := criticalDNSProbeHosts(effective, watchdogDNSProbeMaxHosts, true)
 	if len(hosts) == 0 {
 		if perr := probeSidecarProxy(); perr != nil {
-			return stack.HealthResult{
-				Healthy:      false,
-				Immediate:    false,
-				SelfHealable: false,
-				Reason:       "proxy_dataplane_unreachable:" + socksAddr + "->" + proxyTarget,
-			}
+			return proxyFailureResult()
 		}
 		return stack.HealthResult{Healthy: true}
 	}
@@ -711,12 +1007,7 @@ func checkEgressSystemDNSHealth(ctx context.Context, effective config.ProjectCon
 		// Even when DNS resolves (e.g. from mDNSResponder cache), verify the
 		// sidecar SOCKS5 upstream dataplane actually reaches dns-proxy.
 		if perr := probeSidecarProxy(); perr != nil {
-			return stack.HealthResult{
-				Healthy:      false,
-				Immediate:    false,
-				SelfHealable: false,
-				Reason:       "proxy_dataplane_unreachable:" + socksAddr + "->" + proxyTarget,
-			}
+			return proxyFailureResult()
 		}
 		return stack.HealthResult{Healthy: true}
 	}
@@ -729,13 +1020,7 @@ func checkEgressSystemDNSHealth(ctx context.Context, effective config.ProjectCon
 		// (keep SelfHealable=true so Stage-1 DNS self-heal runs).
 		if socksAddr != "" && proxyTarget != "" && watchdogProxyProbeFunc != nil {
 			if perr := probeSidecarProxy(); perr != nil {
-				return stack.HealthResult{
-					Healthy:        false,
-					Immediate:      false,
-					SelfHealable:   false,
-					PartialFailure: false,
-					Reason:         "proxy_dataplane_unreachable:" + socksAddr + "->" + proxyTarget,
-				}
+				return proxyFailureResult()
 			}
 		}
 	}

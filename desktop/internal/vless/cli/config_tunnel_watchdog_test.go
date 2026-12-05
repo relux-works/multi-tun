@@ -748,4 +748,143 @@ func TestStackStatusSurfacesDegradedWatchdogMember(t *testing.T) {
 	if !handled || code != 0 || strings.Contains(stdout.String(), "degraded") {
 		t.Fatalf("stale watchdog snapshot must not mark stack degraded, got:\n%s", stdout.String())
 	}
+
+	// 3. Positive: healthy failover member surfaces failover_from=... in wave-tun status.
+	failoverSnap, _ := json.MarshalIndent(stack.WatchdogSnapshot{
+		Version:   1,
+		PID:       selfPID,
+		UpdatedAt: time.Now().UTC(),
+		Members: []stack.MemberMonitorStatus{{
+			Selector:       "amnezia/us",
+			Server:         "amnezia",
+			Profile:        "us",
+			Role:           "egress",
+			Healthy:        true,
+			FailoverFrom:   "primary-egress/us",
+			FailoverReason: "proxy_dataplane_unreachable",
+		}},
+	}, "", "  ")
+	if err := os.WriteFile(watchdogStatePath(cfg.CacheDir), failoverSnap, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	handled, code = app.maybeStackStatus(cfgPath, "", "", nil)
+	if !handled || code != 0 || !strings.Contains(stdout.String(), "failover_from=primary-egress/us") || strings.Contains(stdout.String(), "stack: degraded") {
+		t.Fatalf("expected healthy status with failover_from=primary-egress/us, got:\n%s", stdout.String())
+	}
+
+	// 4. Negative: inactive TRACKED egress whose failover exhausted MUST still surface stack: degraded
+	// even if watchdog snapshot expired; conversely an UNTRACKED inactive egress must NOT falsely show degraded.
+	_ = session.ClearCurrent(effective.CacheDir)
+	trackedState, _ := json.MarshalIndent(stack.ActiveStackState{
+		Version: 1,
+		Members: []stack.MemberState{{
+			Spec:   stack.MemberSpec{Selector: "amnezia/us", Server: "amnezia", Profile: "us", Kind: stack.ProviderAmneziaAWG, Role: "egress"},
+			Active: false,
+			Status: "reconnecting",
+			Error:  "proxy_dataplane_unreachable",
+		}},
+	}, "", "  ")
+	if err := os.WriteFile(filepath.Join(cfg.CacheDir, "active-stack.json"), trackedState, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exhaustedSnap, _ := json.MarshalIndent(stack.WatchdogSnapshot{
+		Version:   1,
+		PID:       selfPID,
+		UpdatedAt: time.Now().UTC(),
+		Members: []stack.MemberMonitorStatus{{
+			Selector:   "amnezia/us",
+			Server:     "amnezia",
+			Profile:    "us",
+			Role:       "egress",
+			Healthy:    false,
+			LastReason: "proxy_dataplane_unreachable",
+		}},
+	}, "", "  ")
+	if err := os.WriteFile(watchdogStatePath(cfg.CacheDir), exhaustedSnap, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	handled, code = app.maybeStackStatus(cfgPath, "", "", nil)
+	if !handled || code != 0 || !strings.Contains(stdout.String(), "stack: degraded (0 active, 1 unhealthy)") || !strings.Contains(stdout.String(), "health=degraded") {
+		t.Fatalf("expected degraded status for inactive tracked egress, got:\n%s", stdout.String())
+	}
+
+	// Negative: explicitly stopped (untracked) member must NOT falsely surface stale watchdog unhealthy status.
+	if err := os.WriteFile(filepath.Join(cfg.CacheDir, "active-stack.json"), []byte(`{"Version":1,"Members":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	handled, code = app.maybeStackStatus(cfgPath, "", "", nil)
+	if !handled || code != 0 || strings.Contains(stdout.String(), "stack: degraded") {
+		t.Fatalf("untracked inactive member must NOT mark idle stack degraded, got:\n%s", stdout.String())
+	}
+}
+
+func TestEgressFailoverCandidatesFromFailClosedAllowedTunnels(t *testing.T) {
+	tr := true
+	fl := false
+	cfg := config.Default()
+	cfg.CacheDir = filepath.Join(t.TempDir(), "cache")
+	cfg.Servers = map[string]config.ServerConfig{
+		"corp-overlay": {
+			Engine:   &config.EngineConfig{Type: config.EngineOpenConnect},
+			Profiles: map[string]config.ProfileConfig{"outside": {}},
+		},
+		"amnezia": {
+			Engine:   &config.EngineConfig{Type: config.EngineAWG},
+			Profiles: map[string]config.ProfileConfig{"us": {Selector: "us-west"}},
+		},
+		"backup-vless": {
+			Engine:   &config.EngineConfig{Type: config.EngineVLESS},
+			Profiles: map[string]config.ProfileConfig{"nl": {Selector: "backup-vless-nl"}},
+		},
+		"phantombot": {
+			Engine:   &config.EngineConfig{Type: config.EngineVLESS},
+			Profiles: map[string]config.ProfileConfig{"us": {Selector: "US"}},
+		},
+	}
+	cfg.FailClosed = &config.FailClosedConfig{
+		Enabled:        &tr,
+		AllowedTunnels: []string{"amnezia/us", "corp-overlay/outside", "unknown/us", "backup-vless-nl", "phantombot-us", "PHANTOMBOT/US"},
+	}
+
+	// Same-country (US) candidate is preferred ahead of cross-country (NL), accepting dashed and selector forms.
+	got := egressFailoverCandidates(cfg, "amnezia/us")
+	want := []string{"phantombot/us", "backup-vless/nl"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("egressFailoverCandidates() = %v, want %v", got, want)
+	}
+
+	// Negative 1: fail_closed.enabled=false disables automatic failover candidates.
+	cfg.FailClosed.Enabled = &fl
+	if got := egressFailoverCandidates(cfg, "amnezia/us"); len(got) != 0 {
+		t.Fatalf("expected no failover candidates when fail_closed.enabled=false, got %v", got)
+	}
+
+	// Negative 2: empty allowed_tunnels yields nil.
+	cfg.FailClosed.Enabled = &tr
+	cfg.FailClosed.AllowedTunnels = nil
+	if got := egressFailoverCandidates(cfg, "amnezia/us"); len(got) != 0 {
+		t.Fatalf("expected no candidates when allowed_tunnels empty, got %v", got)
+	}
+}
+
+func TestEgressHealthReturnsUplinkOfflineWhenPhysicalUplinkDown(t *testing.T) {
+	prevUplink := watchdogHasPhysicalUplinkFunc
+	prevProxy := watchdogProxyProbeFunc
+	prevResolve := watchdogResolveIPFunc
+	t.Cleanup(func() {
+		watchdogHasPhysicalUplinkFunc = prevUplink
+		watchdogProxyProbeFunc = prevProxy
+		watchdogResolveIPFunc = prevResolve
+	})
+	watchdogHasPhysicalUplinkFunc = func() bool { return false }
+	watchdogProxyProbeFunc = func(context.Context, string, string) error { return errors.New("network is down") }
+	watchdogResolveIPFunc = nil
+
+	res := checkEgressSystemDNSHealth(context.Background(), config.Default(), session.CurrentSession{}, "127.0.0.1:20809", "8.8.4.4:53")
+	if res.Healthy || res.Reason != "uplink_offline" {
+		t.Fatalf("expected uplink_offline when physical uplink is down, got %+v", res)
+	}
 }

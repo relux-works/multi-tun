@@ -88,7 +88,7 @@ func (a *App) runReconcile(args []string) int {
 		reconnectArgs = append(reconnectArgs, "--selector", current.ProfileID)
 	}
 	fmt.Fprintf(a.stdout, "reconcile: reconnecting (overlay_active=%t reason=%q)\n", desiredActive, *reason)
-	return a.runReconnect(reconnectArgs)
+	return a.runReconnectWithOptions(reconnectArgs, true)
 }
 
 func normalizedReconcileDomains(values []string) []string {
