@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/relux-works/wave-tun/desktop/internal/core/vpncore"
+	"github.com/relux-works/wave-tun/desktop/internal/stack"
+	"github.com/relux-works/wave-tun/desktop/internal/vless/config"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/model"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/session"
 	"github.com/relux-works/wave-tun/desktop/internal/vless/subscription"
@@ -382,4 +384,268 @@ func TestFailClosedAppliedBeforeStart(t *testing.T) {
 			t.Fatalf("ready=%v: exit %d order %v want %s: %s", tc.ready, code, order, tc.want, errb.String())
 		}
 	}
+}
+
+func TestStopDownAndFailedStartKeepFailClosedArmedAndPrintBlockingNotice(t *testing.T) {
+	enforcingStatus := vpncore.FailClosedStatus{Enabled: true, Enforcing: true, PFEnabled: true, AnchorLoaded: true, TokenHeld: true, LiveChecked: true}
+	wantWarning := "fail_closed guard remains ACTIVE (blocking codex while tunnel is down); run 'wave-tun failclosed off' if you want direct access"
+
+	t.Run("stop_keeps_guard_armed_and_warns_when_blocking", func(t *testing.T) {
+		cfgPath := writeFailClosedConfig(t, `{"enabled":true}`)
+		f := &fcFakes{statusOut: enforcingStatus}
+		withFailClosedFakes(t, f, []ifaceInfo{{"en0", true}}, nil)
+		prevReady := failClosedHelperReadyCLI
+		prevStopWD := stopWatchdogFunc
+		prevStop := stopCurrentSessionFunc
+		t.Cleanup(func() {
+			failClosedHelperReadyCLI = prevReady
+			stopWatchdogFunc = prevStopWD
+			stopCurrentSessionFunc = prevStop
+		})
+		failClosedHelperReadyCLI = func() bool { return true }
+		stopWatchdogFunc = func(config.ProjectConfig) (bool, error) { return false, nil }
+		stopCurrentSessionFunc = func(string, config.PrivilegedLaunchConfig, bool, time.Duration) (*session.CurrentSession, string, error) {
+			return nil, "none", nil
+		}
+
+		var out, errb bytes.Buffer
+		if code := New(&out, &errb).Run([]string{"stop", "--config", cfgPath}); code != 0 {
+			t.Fatalf("stop exit %d: %s", code, errb.String())
+		}
+		if f.clears != 0 {
+			t.Fatalf("stop MUST keep fail_closed armed, got clears=%d", f.clears)
+		}
+		if !strings.Contains(errb.String(), wantWarning) {
+			t.Fatalf("expected 1-line blocking warning in stderr, got:\n%s", errb.String())
+		}
+	})
+
+	t.Run("failed_stack_start_keeps_guard_armed_and_warns_when_blocking", func(t *testing.T) {
+		cfgPath, _ := stackCLIConfig(t)
+		f := &fcFakes{statusOut: enforcingStatus}
+		withFailClosedFakes(t, f, []ifaceInfo{{"en0", true}}, nil)
+		prevReady := failClosedHelperReadyCLI
+		prevCoord := newStackCoordinatorCLI
+		t.Cleanup(func() {
+			failClosedHelperReadyCLI = prevReady
+			newStackCoordinatorCLI = prevCoord
+		})
+		failClosedHelperReadyCLI = func() bool { return true }
+		newStackCoordinatorCLI = func(*App, config.ProjectConfig, string, bool) (stackController, error) {
+			return &stubStackController{
+				startFn: func(context.Context, []string, stack.StartStackOptions) (stack.StackReport, error) {
+					return stack.StackReport{
+						Verdict:    stack.VerdictRefuse,
+						State:      stack.StateIdle,
+						RolledBack: []string{"corp-overlay"},
+					}, errors.New("startup readiness failed")
+				},
+			}, nil
+		}
+
+		var out, errb bytes.Buffer
+		if code := New(&out, &errb).Run([]string{"start", "--config", cfgPath, "corp-overlay", "egress-a/us"}); code != 1 {
+			t.Fatalf("expected exit 1 on failed start, got %d", code)
+		}
+		if f.clears != 0 {
+			t.Fatalf("failed start MUST keep fail_closed armed, got clears=%d", f.clears)
+		}
+		if !strings.Contains(errb.String(), wantWarning) {
+			t.Fatalf("expected 1-line blocking warning on failed start, got:\n%s", errb.String())
+		}
+	})
+
+	t.Run("down_keeps_guard_armed_and_warns_when_blocking", func(t *testing.T) {
+		cfgPath, _ := stackCLIConfig(t)
+		f := &fcFakes{statusOut: enforcingStatus}
+		withFailClosedFakes(t, f, []ifaceInfo{{"en0", true}}, nil)
+		prevReady := failClosedHelperReadyCLI
+		prevCoord := newStackCoordinatorCLI
+		prevStopWD := stopWatchdogFunc
+		t.Cleanup(func() {
+			failClosedHelperReadyCLI = prevReady
+			newStackCoordinatorCLI = prevCoord
+			stopWatchdogFunc = prevStopWD
+		})
+		failClosedHelperReadyCLI = func() bool { return true }
+		stopWatchdogFunc = func(config.ProjectConfig) (bool, error) { return false, nil }
+		newStackCoordinatorCLI = func(*App, config.ProjectConfig, string, bool) (stackController, error) {
+			return &stubStackController{
+				downFn: func(context.Context, string, stack.DownOptions) (stack.StackReport, error) {
+					return stack.StackReport{Verdict: stack.VerdictClose, State: stack.StateIdle}, nil
+				},
+			}, nil
+		}
+
+		var out, errb bytes.Buffer
+		if code := New(&out, &errb).Run([]string{"down", "--config", cfgPath, "egress-a/us"}); code != 0 {
+			t.Fatalf("down exit %d: %s", code, errb.String())
+		}
+		if f.clears != 0 {
+			t.Fatalf("down MUST keep fail_closed armed, got clears=%d", f.clears)
+		}
+		if !strings.Contains(errb.String(), wantWarning) {
+			t.Fatalf("expected 1-line blocking warning on down, got:\n%s", errb.String())
+		}
+	})
+
+	t.Run("prepare_phase_legacy_start_failure_keeps_guard_armed_and_warns", func(t *testing.T) {
+		cfgPath := writeFailClosedConfig(t, `{"enabled":true}`)
+		f := &fcFakes{statusOut: enforcingStatus}
+		withFailClosedFakes(t, f, []ifaceInfo{{"en0", true}}, nil)
+		prevReady := failClosedHelperReadyCLI
+		t.Cleanup(func() { failClosedHelperReadyCLI = prevReady })
+		failClosedHelperReadyCLI = func() bool { return true }
+
+		// Legacy start with --refresh=false and no snapshot fails during prepareStart.
+		var out, errb bytes.Buffer
+		if code := New(&out, &errb).Run([]string{"start", "--config", cfgPath, "--refresh=false"}); code == 0 {
+			t.Fatalf("expected prepareStart failure, got exit 0")
+		}
+		if f.clears != 0 {
+			t.Fatalf("prepare-phase start failure MUST keep fail_closed armed, got clears=%d", f.clears)
+		}
+		if !strings.Contains(errb.String(), wantWarning) {
+			t.Fatalf("expected 1-line blocking warning on prepareStart failure, got:\n%s", errb.String())
+		}
+	})
+
+	t.Run("down_error_still_warns_when_blocking", func(t *testing.T) {
+		cfgPath, _ := stackCLIConfig(t)
+		f := &fcFakes{statusOut: enforcingStatus}
+		withFailClosedFakes(t, f, []ifaceInfo{{"en0", true}}, nil)
+		prevReady := failClosedHelperReadyCLI
+		prevCoord := newStackCoordinatorCLI
+		t.Cleanup(func() {
+			failClosedHelperReadyCLI = prevReady
+			newStackCoordinatorCLI = prevCoord
+		})
+		failClosedHelperReadyCLI = func() bool { return true }
+		newStackCoordinatorCLI = func(*App, config.ProjectConfig, string, bool) (stackController, error) {
+			return &stubStackController{
+				downFn: func(context.Context, string, stack.DownOptions) (stack.StackReport, error) {
+					return stack.StackReport{Verdict: stack.VerdictRefuse}, errors.New("persist stack state failed")
+				},
+			}, nil
+		}
+
+		var out, errb bytes.Buffer
+		if code := New(&out, &errb).Run([]string{"down", "--config", cfgPath, "egress-a/us"}); code == 0 {
+			t.Fatalf("expected down error exit, got 0")
+		}
+		if f.clears != 0 {
+			t.Fatalf("failed down MUST keep fail_closed armed, got clears=%d", f.clears)
+		}
+		if !strings.Contains(errb.String(), wantWarning) {
+			t.Fatalf("expected 1-line blocking warning on failed down, got:\n%s", errb.String())
+		}
+	})
+
+	t.Run("interface_inspection_error_does_not_claim_tunnel_is_down", func(t *testing.T) {
+		cfgPath := writeFailClosedConfig(t, `{"enabled":true}`)
+		f := &fcFakes{statusOut: enforcingStatus}
+		withFailClosedFakes(t, f, nil, nil)
+		failClosedInterfacesCLI = func() ([]ifaceInfo, error) { return nil, errors.New("net.Interfaces unavailable") }
+		prevReady := failClosedHelperReadyCLI
+		prevStopWD := stopWatchdogFunc
+		prevStop := stopCurrentSessionFunc
+		t.Cleanup(func() {
+			failClosedHelperReadyCLI = prevReady
+			stopWatchdogFunc = prevStopWD
+			stopCurrentSessionFunc = prevStop
+		})
+		failClosedHelperReadyCLI = func() bool { return true }
+		stopWatchdogFunc = func(config.ProjectConfig) (bool, error) { return false, nil }
+		stopCurrentSessionFunc = func(string, config.PrivilegedLaunchConfig, bool, time.Duration) (*session.CurrentSession, string, error) {
+			return nil, "none", nil
+		}
+
+		var out, errb bytes.Buffer
+		if code := New(&out, &errb).Run([]string{"stop", "--config", cfgPath}); code != 0 {
+			t.Fatalf("stop exit %d: %s", code, errb.String())
+		}
+		if strings.Contains(errb.String(), "while tunnel is down") {
+			t.Fatalf("interface inspection failure must NOT falsely claim tunnel is down, got:\n%s", errb.String())
+		}
+		if !strings.Contains(errb.String(), "could not verify tunnel interface") {
+			t.Fatalf("expected honest interface-inspection warning, got:\n%s", errb.String())
+		}
+	})
+
+	t.Run("no_blocking_warning_when_guard_off_or_tunnel_up", func(t *testing.T) {
+		cfgPath := writeFailClosedConfig(t, `{"enabled":true}`)
+		for _, tc := range []struct {
+			name string
+			st   vpncore.FailClosedStatus
+			ifs  []ifaceInfo
+		}{
+			{"guard_not_enforcing", vpncore.FailClosedStatus{}, []ifaceInfo{{"en0", true}}},
+			{"tunnel_still_up", enforcingStatus, upIfs},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := &fcFakes{statusOut: tc.st}
+				withFailClosedFakes(t, f, tc.ifs, nil)
+				prevReady := failClosedHelperReadyCLI
+				prevStopWD := stopWatchdogFunc
+				prevStop := stopCurrentSessionFunc
+				t.Cleanup(func() {
+					failClosedHelperReadyCLI = prevReady
+					stopWatchdogFunc = prevStopWD
+					stopCurrentSessionFunc = prevStop
+				})
+				failClosedHelperReadyCLI = func() bool { return true }
+				stopWatchdogFunc = func(config.ProjectConfig) (bool, error) { return false, nil }
+				stopCurrentSessionFunc = func(string, config.PrivilegedLaunchConfig, bool, time.Duration) (*session.CurrentSession, string, error) {
+					return nil, "none", nil
+				}
+
+				var out, errb bytes.Buffer
+				if code := New(&out, &errb).Run([]string{"stop", "--config", cfgPath}); code != 0 {
+					t.Fatalf("stop exit %d: %s", code, errb.String())
+				}
+				if f.clears != 0 || strings.Contains(errb.String(), "fail_closed guard remains ACTIVE") {
+					t.Fatalf("unexpected warning or clear: clears=%d stderr=%q", f.clears, errb.String())
+				}
+			})
+		}
+	})
+}
+
+type stubStackController struct {
+	startFn  func(context.Context, []string, stack.StartStackOptions) (stack.StackReport, error)
+	upFn     func(context.Context, string, stack.UpOptions) (stack.StackReport, error)
+	downFn   func(context.Context, string, stack.DownOptions) (stack.StackReport, error)
+	stopFn   func(context.Context, stack.DownOptions) (stack.StackReport, error)
+	statusFn func(context.Context) (stack.StackStatus, error)
+}
+
+func (s *stubStackController) StartStack(ctx context.Context, sel []string, opts stack.StartStackOptions) (stack.StackReport, error) {
+	if s.startFn != nil {
+		return s.startFn(ctx, sel, opts)
+	}
+	return stack.StackReport{}, nil
+}
+func (s *stubStackController) Up(ctx context.Context, sel string, opts stack.UpOptions) (stack.StackReport, error) {
+	if s.upFn != nil {
+		return s.upFn(ctx, sel, opts)
+	}
+	return stack.StackReport{}, nil
+}
+func (s *stubStackController) Down(ctx context.Context, sel string, opts stack.DownOptions) (stack.StackReport, error) {
+	if s.downFn != nil {
+		return s.downFn(ctx, sel, opts)
+	}
+	return stack.StackReport{}, nil
+}
+func (s *stubStackController) StopStack(ctx context.Context, opts stack.DownOptions) (stack.StackReport, error) {
+	if s.stopFn != nil {
+		return s.stopFn(ctx, opts)
+	}
+	return stack.StackReport{}, nil
+}
+func (s *stubStackController) Status(ctx context.Context) (stack.StackStatus, error) {
+	if s.statusFn != nil {
+		return s.statusFn(ctx)
+	}
+	return stack.StackStatus{State: stack.StateIdle}, nil
 }

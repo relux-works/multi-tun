@@ -560,3 +560,573 @@ func TestMarkActiveAWGEndpointDeadPrefersSessionOverMutableFile(t *testing.T) {
 		t.Fatal("expected fallback awg.json endpoint to be marked dead when ProfileEndpoint is empty")
 	}
 }
+
+func TestStartPreparedAWGPinnedSelectorRetriesSameCountryAlternateWithRevoke(t *testing.T) {
+	f := installAmneziaFake(t)
+	_, cfg := setupAmneziaConfig(t)
+	token := cliGatewayToken(t, "awg")
+	f.items["wave-tun/amnezia/key"] = token
+
+	now := time.Date(2026, 12, 5, 21, 0, 0, 0, time.UTC)
+	prevNow := watchdogNowFunc
+	prevStart := startSessionFunc
+	prevStopped := sessionStoppedFunc
+	prevExe := awgSidecarExecutableFunc
+	prevUplink := watchdogHasPhysicalUplinkFunc
+	t.Cleanup(func() {
+		watchdogNowFunc = prevNow
+		startSessionFunc = prevStart
+		sessionStoppedFunc = prevStopped
+		awgSidecarExecutableFunc = prevExe
+		watchdogHasPhysicalUplinkFunc = prevUplink
+	})
+	watchdogNowFunc = func() time.Time { return now }
+	sessionStoppedFunc = func(session.CurrentSession) (bool, error) { return true, nil }
+	awgSidecarExecutableFunc = func() (string, error) { return "/fake/wave-tun", nil }
+	uplinkUp := true
+	watchdogHasPhysicalUplinkFunc = func() bool { return uplinkUp }
+
+	info := amnezia.AccountInfo{
+		AvailableCountries: []amnezia.AvailableCountry{
+			{ServerCountryCode: "us-west", ServerCountryCodeL10n: "us", ServerCountryName: "USA West", AvailableProtocols: []string{"awg"}},
+			{ServerCountryCode: "us-east", ServerCountryCodeL10n: "us", ServerCountryName: "USA East", AvailableProtocols: []string{"awg"}},
+			{ServerCountryCode: "de", ServerCountryCodeL10n: "de", ServerCountryName: "Germany", AvailableProtocols: []string{"awg"}},
+		},
+	}
+	if err := subscription.SaveCache(cfg.CacheDir, subscription.CacheSnapshot{
+		SourceURL:     "keychain://wave-tun/amnezia/key",
+		SourceMode:    config.SourceModeAmnezia,
+		FetchedAt:     now,
+		PayloadFormat: "amnezia-premium-v2",
+		Profiles:      info.CatalogProfiles("awg"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadWest := cliAWGExportForEndpoint(t, "$WIREGUARD_CLIENT_PRIVATE_KEY", "us-west", "USA West", "198.51.100.10:51821")
+	healthyEast := cliAWGExportForEndpoint(t, "$WIREGUARD_CLIENT_PRIVATE_KEY", "us-east", "USA East", "198.51.100.20:51822")
+
+	var mu sync.Mutex
+	var negCodes []string
+	var revCodes []string
+	installCLIGateway(t, func(path string, req map[string]any) any {
+		mu.Lock()
+		defer mu.Unlock()
+		code, _ := req["server_country_code"].(string)
+		if path == "/v1/revoke_config" {
+			revCodes = append(revCodes, code)
+			return map[string]any{"http_status": 200}
+		}
+		negCodes = append(negCodes, code)
+		if code == "us-east" {
+			return map[string]any{"http_status": 201, "config": healthyEast}
+		}
+		return map[string]any{"http_status": 201, "config": deadWest}
+	})
+
+	// Explicit single-server selector (options.match == nil), pinned single-server shape.
+	cfg.SelectedProfile = "amnezia-us-west"
+	cfg.Default = nil
+	cfg.Servers = nil
+	var stderr bytes.Buffer
+	app := New(io.Discard, &stderr)
+	prep, err := app.prepareStart(cfg, startOptions{
+		serverName:    "amnezia",
+		configProfile: "us",
+		refresh:       false,
+		refreshSet:    true,
+	})
+	if err != nil {
+		t.Fatalf("prepareStart() error = %v", err)
+	}
+	if prep.profile.ID != "amnezia-us-west" {
+		t.Fatalf("initial profile = %s, want amnezia-us-west", prep.profile.ID)
+	}
+
+	// 1. Positive: us-west fails with real session.go readiness timeout -> marks endpoint & server dead,
+	// revokes us-west, widens to same-country sibling us-east, and succeeds cleanly.
+	var startAttempts []string
+	startSessionFunc = func(dir, configPath string, profile model.Profile, options session.StartOptions) (session.CurrentSession, error) {
+		ep := fmt.Sprintf("%s:%d", profile.Host, profile.Port)
+		startAttempts = append(startAttempts, profile.ID+"@"+ep)
+		if ep == "198.51.100.10:51821" {
+			return session.CurrentSession{ID: "failed-west", PID: 9101},
+				errors.New("timed out waiting for public DNS readiness (proxy 127.0.0.1:20809->8.8.4.4:53: socks5 connect reply: read tcp 127.0.0.1:50001->127.0.0.1:20809: use of closed network connection); inspect /tmp/x")
+		}
+		return session.CurrentSession{ID: "ok-east", PID: 9102, Engine: config.EngineAWG, ProfileID: profile.ID, ConfigPath: configPath}, nil
+	}
+	started, err := app.startPrepared(cfg, prep)
+	if err != nil {
+		t.Fatalf("startPrepared() expected same-country retry success, got err = %v", err)
+	}
+	if started.ID != "ok-east" || started.ProfileID != "amnezia-us-east" {
+		t.Fatalf("unexpected started session: %+v", started)
+	}
+	if !slices.Equal(startAttempts, []string{"amnezia-us-west@198.51.100.10:51821", "amnezia-us-east@198.51.100.20:51822"}) {
+		t.Fatalf("unexpected start attempts: %v", startAttempts)
+	}
+	mu.Lock()
+	gotNeg := append([]string(nil), negCodes...)
+	gotRev := append([]string(nil), revCodes...)
+	mu.Unlock()
+	if slices.Contains(gotNeg, "de") {
+		t.Fatalf("different country de must NEVER be negotiated: %v", gotNeg)
+	}
+	if !slices.Contains(gotRev, "us-west") {
+		t.Fatalf("expected RevokeConfig(us-west), got %v", gotRev)
+	}
+	if !awg.IsEndpointOnCooldown(cfg.CacheDir, "198.51.100.10:51821", now) || !awg.IsServerOnCooldown(cfg.CacheDir, "us-west", now) {
+		t.Fatal("dead endpoint and server code us-west must both be on cooldown")
+	}
+	if awg.IsServerOnCooldown(cfg.CacheDir, "us-east", now) {
+		t.Fatal("healthy us-east must not be on cooldown")
+	}
+
+	// 2. Negative: when physical uplink is offline, readiness error must NOT poison cooldown or call RevokeConfig.
+	_, cfgOffline := setupAmneziaConfig(t)
+	if err := subscription.SaveCache(cfgOffline.CacheDir, subscription.CacheSnapshot{
+		SourceURL:     "keychain://wave-tun/amnezia/key",
+		SourceMode:    config.SourceModeAmnezia,
+		FetchedAt:     now,
+		PayloadFormat: "amnezia-premium-v2",
+		Profiles:      info.CatalogProfiles("awg"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfgOffline.SelectedProfile = "amnezia-us-west"
+	cfgOffline.Default = nil
+	cfgOffline.Servers = nil
+	prepOff, err := app.prepareStart(cfgOffline, startOptions{serverName: "amnezia", configProfile: "us", refresh: false, refreshSet: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	revCodes = nil
+	mu.Unlock()
+	uplinkUp = false
+	startAttempts = nil
+	startSessionFunc = func(dir, configPath string, profile model.Profile, options session.StartOptions) (session.CurrentSession, error) {
+		startAttempts = append(startAttempts, profile.ID)
+		return session.CurrentSession{ID: "offline-fail", PID: 9103}, errors.New("timed out waiting for public DNS readiness (proxy 127.0.0.1:20809->8.8.4.4:53: i/o timeout)")
+	}
+	if _, err := app.startPrepared(cfgOffline, prepOff); err == nil {
+		t.Fatal("expected error when uplink is offline")
+	}
+	if len(startAttempts) != 1 {
+		t.Fatalf("offline uplink must not spin retries, attempts=%v", startAttempts)
+	}
+	if awg.IsEndpointOnCooldown(cfgOffline.CacheDir, "198.51.100.10:51821", now) || awg.IsServerOnCooldown(cfgOffline.CacheDir, "us-west", now) {
+		t.Fatal("offline uplink must NOT poison endpoint or server cooldown")
+	}
+	mu.Lock()
+	offlineRevokes := len(revCodes)
+	mu.Unlock()
+	if offlineRevokes != 0 {
+		t.Fatalf("offline uplink must NOT call RevokeConfig, got %d calls", offlineRevokes)
+	}
+
+	// 3. Negative: when all same-country AWG servers fail readiness, retries stay bounded
+	// at maxAWGStartAttempts (3), return error cleanly, and never loop infinitely.
+	_, cfgExhaust := setupAmneziaConfig(t)
+	if err := subscription.SaveCache(cfgExhaust.CacheDir, subscription.CacheSnapshot{
+		SourceURL:     "keychain://wave-tun/amnezia/key",
+		SourceMode:    config.SourceModeAmnezia,
+		FetchedAt:     now,
+		PayloadFormat: "amnezia-premium-v2",
+		Profiles:      info.CatalogProfiles("awg"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cfgExhaust.SelectedProfile = "amnezia-us-west"
+	cfgExhaust.Default = nil
+	cfgExhaust.Servers = nil
+	uplinkUp = true
+	portCounter := 51830
+	installCLIGateway(t, func(path string, req map[string]any) any {
+		if path == "/v1/revoke_config" {
+			return map[string]any{"http_status": 200}
+		}
+		code, _ := req["server_country_code"].(string)
+		portCounter++
+		exp := cliAWGExportForEndpoint(t, "$WIREGUARD_CLIENT_PRIVATE_KEY", code, "USA", fmt.Sprintf("198.51.100.30:%d", portCounter))
+		return map[string]any{"http_status": 201, "config": exp}
+	})
+	prepEx, err := app.prepareStart(cfgExhaust, startOptions{serverName: "amnezia", configProfile: "us", refresh: false, refreshSet: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	startAttempts = nil
+	startSessionFunc = func(dir, configPath string, profile model.Profile, options session.StartOptions) (session.CurrentSession, error) {
+		startAttempts = append(startAttempts, fmt.Sprintf("%s@%s:%d", profile.ID, profile.Host, profile.Port))
+		return session.CurrentSession{ID: "exhaust-fail", PID: 9104}, errors.New("timed out waiting for public DNS readiness (proxy 127.0.0.1:20809->8.8.4.4:53: socks5 connect reply: i/o timeout)")
+	}
+	if _, err := app.startPrepared(cfgExhaust, prepEx); err == nil {
+		t.Fatal("expected error when all same-country AWG servers fail readiness")
+	}
+	if len(startAttempts) != maxAWGStartAttempts {
+		t.Fatalf("start attempts = %d (%v), want bounded %d", len(startAttempts), startAttempts, maxAWGStartAttempts)
+	}
+}
+
+// Claim: classifyAWGEndpointFailure distinguishes remote proxy/handshake/DNS
+// timeouts from local scutil DNS-handoff and process-inspection faults so local
+// errors never poison remote cooldowns or trigger RevokeConfig.
+func TestClassifyAWGEndpointFailureRejectsLocalFaults(t *testing.T) {
+	t.Parallel()
+
+	localCases := []struct {
+		name string
+		err  error
+	}{
+		{"typed_local_dns_handoff", &session.StartupReadinessError{Cause: session.ReadinessCauseLocalDNSHandoff, Reason: "scutil handoff not visible for utun9", LogPath: "/tmp/x"}},
+		{"string_scutil_handoff", errors.New("timed out waiting for public DNS readiness (scutil handoff not visible for utun9); inspect /tmp/x")},
+		{"check_singbox_local", errors.New("check sing-box during startup readiness: helper rpc failed")},
+		{"singbox_exited_local", errors.New("sing-box exited during startup readiness; inspect /tmp/x")},
+		{"tun_busy_local", errors.New("tun interface busy")},
+	}
+	for _, tc := range localCases {
+		if got := classifyAWGEndpointFailure(tc.err); got != "" {
+			t.Fatalf("classifyAWGEndpointFailure(%s) = %q, want empty", tc.name, got)
+		}
+	}
+
+	remoteCases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"typed_proxy_dataplane", &session.StartupReadinessError{Cause: session.ReadinessCauseProxyDataplane, Reason: "proxy 127.0.0.1:20809->8.8.4.4:53: i/o timeout", LogPath: "/tmp/x"}, "proxy_dataplane_unreachable"},
+		{"typed_dns_resolution", &session.StartupReadinessError{Cause: session.ReadinessCauseDNSResolution, Reason: "resolve cloudflare.com: i/o timeout", LogPath: "/tmp/x"}, "startup_readiness_failed"},
+		{"string_socks5_timeout", errors.New("timed out waiting for public DNS readiness (proxy 127.0.0.1:20809->8.8.4.4:53: socks5 connect reply: eof)"), "startup_readiness_failed"},
+		{"handshake_timeout", errors.New("awg-proxy handshake timeout"), "awg_handshake_timeout"},
+	}
+	for _, tc := range remoteCases {
+		if got := classifyAWGEndpointFailure(tc.err); got != tc.want {
+			t.Fatalf("classifyAWGEndpointFailure(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Claim: match.exclude is preserved both when widening a pinned single-server
+// selector and when evaluating LKG rollback candidates during startPrepared.
+func TestEligibleAWGCatalogAndLKGHonorMatchExclude(t *testing.T) {
+	now := time.Date(2026, 12, 5, 22, 10, 0, 0, time.UTC)
+	prevNow := watchdogNowFunc
+	prevStart := startSessionFunc
+	prevStopped := sessionStoppedFunc
+	prevUplink := watchdogHasPhysicalUplinkFunc
+	t.Cleanup(func() {
+		watchdogNowFunc = prevNow
+		startSessionFunc = prevStart
+		sessionStoppedFunc = prevStopped
+		watchdogHasPhysicalUplinkFunc = prevUplink
+	})
+	watchdogNowFunc = func() time.Time { return now }
+	sessionStoppedFunc = func(session.CurrentSession) (bool, error) { return true, nil }
+	watchdogHasPhysicalUplinkFunc = func() bool { return true }
+
+	info := amnezia.AccountInfo{
+		AvailableCountries: []amnezia.AvailableCountry{
+			{ServerCountryCode: "us-west", ServerCountryCodeL10n: "us", ServerCountryName: "USA West", AvailableProtocols: []string{"awg"}},
+			{ServerCountryCode: "us-east", ServerCountryCodeL10n: "us", ServerCountryName: "USA East", AvailableProtocols: []string{"awg"}},
+		},
+	}
+	catalog := info.CatalogProfiles("awg")
+	var usWest model.Profile
+	for _, p := range catalog {
+		if p.ID == "amnezia-us-west" {
+			usWest = p
+		}
+	}
+	if usWest.ID != "amnezia-us-west" {
+		t.Fatalf("missing amnezia-us-west in catalog: %+v", catalog)
+	}
+
+	cfgWithExclude := config.ProjectConfig{
+		Servers: map[string]config.ServerConfig{
+			"amnezia": {
+				Profiles: map[string]config.ProfileConfig{
+					"us": {Match: &config.ProfileMatch{Country: "US", Exclude: []string{"east"}}},
+				},
+			},
+		},
+	}
+	// Negative: CLI --selector clears options.match, yet configured alias exclude:["east"] MUST exclude USA East.
+	gotExcluded := eligibleAWGCatalog(cfgWithExclude, catalog, usWest, startOptions{serverName: "amnezia", configProfile: "us"})
+	if len(gotExcluded) != 1 || gotExcluded[0].ID != "amnezia-us-west" {
+		t.Fatalf("expected alias match.exclude to block USA East, got %+v", gotExcluded)
+	}
+	// Positive control: alias without exclude widens to USA East.
+	cfgNoExclude := config.ProjectConfig{
+		Servers: map[string]config.ServerConfig{
+			"amnezia": {Profiles: map[string]config.ProfileConfig{"us": {Selector: "amnezia-us-west"}}},
+		},
+	}
+	gotWidened := eligibleAWGCatalog(cfgNoExclude, catalog, usWest, startOptions{serverName: "amnezia", configProfile: "us"})
+	if len(gotWidened) != 2 || gotWidened[1].ID != "amnezia-us-east" {
+		t.Fatalf("expected widening without exclude to admit USA East, got %+v", gotWidened)
+	}
+
+	// Negative LKG check: cached LKG for excluded USA East MUST NOT be launched by startPrepared.
+	cacheDir := filepath.Join(t.TempDir(), "lkg-exclude")
+	awgPath := filepath.Join(cacheDir, "runtime", "awg.json")
+	sbPath := filepath.Join(cacheDir, "runtime", "sing-box.json")
+	lkgEast := awg.RuntimeConfig{
+		Listen: "127.0.0.1:20809", Endpoint: "198.51.100.20:51822",
+		Addresses: []string{"10.8.1.2/32"}, DNS: []string{"1.1.1.1"}, MTU: 1280,
+		PrivateKey: syntheticAWGKey(10), PublicKey: syntheticAWGKey(11), PresharedKey: syntheticAWGKey(12),
+		AllowedIPs: []string{"0.0.0.0/0"}, PersistentKeepalive: "25",
+	}
+	if err := awg.SaveLastKnownGood(cacheDir, awg.LastKnownGoodRecord{
+		Server: "amnezia", Alias: "us", ProfileID: "amnezia-us-east", ProfileName: "USA East",
+		CountryCode: "US", ServerCountryCode: "us-east", SavedAt: now.Add(-time.Minute), Runtime: lkgEast,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deadWestRT := lkgEast
+	deadWestRT.Endpoint = "198.51.100.10:51821"
+	if err := awg.WriteRuntimeConfig(awgPath, deadWestRT); err != nil {
+		t.Fatal(err)
+	}
+	if err := singbox.Write(sbPath, []byte(`{"initial":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, cfg := stackCLIConfig(t)
+	cfg.CacheDir = cacheDir
+	cfg.Network.Mode = config.RenderModeTun
+	cfg.Artifacts = config.ArtifactsConfig{SingboxConfigPath: sbPath, AWGConfigPath: awgPath}
+	cfg.Engine = &config.EngineConfig{Type: config.EngineAWG}
+
+	var attempts []string
+	startSessionFunc = func(_ string, _ string, profile model.Profile, _ session.StartOptions) (session.CurrentSession, error) {
+		attempts = append(attempts, profile.ID)
+		return session.CurrentSession{ID: "failed-west", PID: 9201}, errors.New("proxy dataplane unreachable")
+	}
+	prep := preparedStart{
+		profile:          usWest,
+		engine:           config.EngineAWG,
+		target:           sbPath,
+		awgTarget:        awgPath,
+		awgRuntime:       &deadWestRT,
+		eligibleCatalog:  gotExcluded, // excludes USA East
+		resolutionServer: "amnezia",
+		resolutionAlias:  "us",
+	}
+	if _, err := New(io.Discard, io.Discard).startPrepared(cfg, prep); err == nil {
+		t.Fatal("expected failure when only excluded LKG exists")
+	}
+	if !slices.Equal(attempts, []string{"amnezia-us-west"}) {
+		t.Fatalf("excluded LKG amnezia-us-east must NEVER be launched, attempts=%v", attempts)
+	}
+}
+
+// Claim: startPrepared strictly bounds total startSessionFunc calls to
+// maxAWGStartAttempts (3) across initial + LKG + retries, skips LKG and
+// dead-marking when uplink is down, aborts retry loop on local/ErrNothingStarted
+// errors, and still revokes dead primary server code when LKG succeeds on an
+// alternate server code.
+func TestStartPreparedAWGBudgetLKGRevokeAndPerAttemptGates(t *testing.T) {
+	f := installAmneziaFake(t)
+	f.items["wave-tun/amnezia/key"] = cliGatewayToken(t, "awg")
+
+	now := time.Date(2026, 12, 5, 22, 20, 0, 0, time.UTC)
+	prevNow := watchdogNowFunc
+	prevStart := startSessionFunc
+	prevStopped := sessionStoppedFunc
+	prevUplink := watchdogHasPhysicalUplinkFunc
+	t.Cleanup(func() {
+		watchdogNowFunc = prevNow
+		startSessionFunc = prevStart
+		sessionStoppedFunc = prevStopped
+		watchdogHasPhysicalUplinkFunc = prevUplink
+	})
+	watchdogNowFunc = func() time.Time { return now }
+	sessionStoppedFunc = func(session.CurrentSession) (bool, error) { return true, nil }
+	uplinkUp := true
+	watchdogHasPhysicalUplinkFunc = func() bool { return uplinkUp }
+
+	info := amnezia.AccountInfo{
+		AvailableCountries: []amnezia.AvailableCountry{
+			{ServerCountryCode: "us-west", ServerCountryCodeL10n: "us", ServerCountryName: "USA West", AvailableProtocols: []string{"awg"}},
+			{ServerCountryCode: "us-east", ServerCountryCodeL10n: "us", ServerCountryName: "USA East", AvailableProtocols: []string{"awg"}},
+		},
+	}
+
+	makeEnv := func(t *testing.T) (config.ProjectConfig, preparedStart, *[]string) {
+		t.Helper()
+		_, cfg := setupAmneziaConfig(t)
+		if err := subscription.SaveCache(cfg.CacheDir, subscription.CacheSnapshot{
+			SourceURL: "keychain://wave-tun/amnezia/key", SourceMode: config.SourceModeAmnezia,
+			FetchedAt: now, PayloadFormat: "amnezia-premium-v2", Profiles: info.CatalogProfiles("awg"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cfg.SelectedProfile = "amnezia-us-west"
+		cfg.Default = nil
+		cfg.Servers = nil
+
+		lkgRT := awg.RuntimeConfig{
+			Listen: "127.0.0.1:20809", Endpoint: "198.51.100.20:51820",
+			Addresses: []string{"10.8.1.2/32"}, DNS: []string{"1.1.1.1"}, MTU: 1280,
+			PrivateKey: syntheticAWGKey(10), PublicKey: syntheticAWGKey(11), PresharedKey: syntheticAWGKey(12),
+			AllowedIPs: []string{"0.0.0.0/0"}, PersistentKeepalive: "25",
+		}
+		if err := awg.SaveLastKnownGood(cfg.CacheDir, awg.LastKnownGoodRecord{
+			Server: "amnezia", Alias: "us", ProfileID: "amnezia-us-east", ProfileName: "USA East",
+			CountryCode: "US", ServerCountryCode: "us-east", SourceRef: "keychain://wave-tun/amnezia/key",
+			SavedAt: now.Add(-2 * time.Minute), Runtime: lkgRT,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var mu sync.Mutex
+		var revoked []string
+		portSeq := 51840
+		installCLIGateway(t, func(path string, req map[string]any) any {
+			mu.Lock()
+			defer mu.Unlock()
+			code, _ := req["server_country_code"].(string)
+			if path == "/v1/revoke_config" {
+				revoked = append(revoked, code)
+				return map[string]any{"http_status": 200}
+			}
+			portSeq++
+			exp := cliAWGExportForEndpoint(t, "$WIREGUARD_CLIENT_PRIVATE_KEY", code, "USA", fmt.Sprintf("198.51.100.30:%d", portSeq))
+			return map[string]any{"http_status": 201, "config": exp}
+		})
+		prep, err := New(io.Discard, io.Discard).prepareStart(cfg, startOptions{serverName: "amnezia", configProfile: "us", refresh: false, refreshSet: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg, prep, &revoked
+	}
+
+	// (a) Unified budget with LKG present: initial (1) + LKG (2) + retry (3) == 3 total, NEVER 4.
+	cfgA, prepA, _ := makeEnv(t)
+	uplinkUp = true
+	var attemptsA []string
+	startSessionFunc = func(_ string, _ string, p model.Profile, _ session.StartOptions) (session.CurrentSession, error) {
+		attemptsA = append(attemptsA, fmt.Sprintf("%s@%s:%d", p.ID, p.Host, p.Port))
+		return session.CurrentSession{ID: "fail", PID: 9301}, errors.New("proxy dataplane unreachable")
+	}
+	if _, err := New(io.Discard, io.Discard).startPrepared(cfgA, prepA); err == nil {
+		t.Fatal("expected error when initial + LKG + retry all fail")
+	}
+	if len(attemptsA) != maxAWGStartAttempts {
+		t.Fatalf("total start attempts with LKG = %d (%v), want strictly %d", len(attemptsA), attemptsA, maxAWGStartAttempts)
+	}
+
+	// (b) Offline uplink with LKG present: LKG MUST NOT launch and MUST NOT enter cooldown.
+	cfgB, prepB, revB := makeEnv(t)
+	uplinkUp = false
+	var attemptsB []string
+	startSessionFunc = func(_ string, _ string, p model.Profile, _ session.StartOptions) (session.CurrentSession, error) {
+		attemptsB = append(attemptsB, p.ID)
+		return session.CurrentSession{ID: "fail-off", PID: 9302}, errors.New("proxy dataplane unreachable")
+	}
+	if _, err := New(io.Discard, io.Discard).startPrepared(cfgB, prepB); err == nil {
+		t.Fatal("expected offline error")
+	}
+	if len(attemptsB) != 1 || awg.IsEndpointOnCooldown(cfgB.CacheDir, "198.51.100.20:51820", now) || len(*revB) != 0 {
+		t.Fatalf("offline uplink with LKG must stop at 1 attempt with zero cooldown/revokes: attempts=%v revokes=%v", attemptsB, *revB)
+	}
+
+	// (c) Attempt 2 (LKG) fails with ErrNothingStarted -> abort immediately without attempt 3.
+	cfgC, prepC, _ := makeEnv(t)
+	uplinkUp = true
+	var attemptsC []string
+	startSessionFunc = func(_ string, _ string, p model.Profile, _ session.StartOptions) (session.CurrentSession, error) {
+		attemptsC = append(attemptsC, p.ID)
+		if len(attemptsC) == 1 {
+			return session.CurrentSession{ID: "fail-1", PID: 9303}, errors.New("proxy dataplane unreachable")
+		}
+		return session.CurrentSession{}, fmt.Errorf("helper refused: %w", session.ErrNothingStarted)
+	}
+	if _, err := New(io.Discard, io.Discard).startPrepared(cfgC, prepC); err == nil {
+		t.Fatal("expected error on ErrNothingStarted")
+	}
+	if len(attemptsC) != 2 {
+		t.Fatalf("local ErrNothingStarted on attempt 2 must abort before attempt 3, got %v", attemptsC)
+	}
+
+	// (d) Primary (us-west) fails, LKG (us-east) succeeds -> us-west MUST still be revoked and us-east server cooldown cleared.
+	cfgD, prepD, revD := makeEnv(t)
+	uplinkUp = true
+	_ = awg.MarkServerDead(cfgD.CacheDir, "us-east", "amnezia/us", "old_error", time.Hour, now)
+	callsD := 0
+	startSessionFunc = func(_ string, cfgPath string, p model.Profile, _ session.StartOptions) (session.CurrentSession, error) {
+		callsD++
+		if callsD == 1 {
+			return session.CurrentSession{ID: "fail-west", PID: 9304}, errors.New("proxy dataplane unreachable")
+		}
+		return session.CurrentSession{ID: "ok-lkg-east", PID: 9305, Engine: config.EngineAWG, ProfileID: p.ID, ConfigPath: cfgPath}, nil
+	}
+	startedD, err := New(io.Discard, io.Discard).startPrepared(cfgD, prepD)
+	if err != nil || startedD.ID != "ok-lkg-east" {
+		t.Fatalf("expected LKG success, got started=%+v err=%v", startedD, err)
+	}
+	if !slices.Contains(*revD, "us-west") {
+		t.Fatalf("expected dead primary us-west revoked after LKG success on us-east, got revokes=%v", *revD)
+	}
+	if awg.IsServerOnCooldown(cfgD.CacheDir, "us-east", now) {
+		t.Fatal("LKG success on us-east must clear us-east server cooldown")
+	}
+}
+
+// Claim: resolveAmneziaRuntimeWithCatalog rejects gateway responses that return
+// a server_country_code outside the eligible same-country catalog (preventing
+// excluded-server or cross-country redirects) and watchdog sidecar_log marks
+// nothing dead when the physical uplink is down.
+func TestGatewayReturnedIdentityValidationAndWatchdogOfflineGate(t *testing.T) {
+	f := installAmneziaFake(t)
+	_, cfg := setupAmneziaConfig(t)
+	f.items["wave-tun/amnezia/key"] = cliGatewayToken(t, "awg")
+
+	now := time.Date(2026, 12, 5, 22, 30, 0, 0, time.UTC)
+	prevNow := watchdogNowFunc
+	prevUplink := watchdogHasPhysicalUplinkFunc
+	t.Cleanup(func() {
+		watchdogNowFunc = prevNow
+		watchdogHasPhysicalUplinkFunc = prevUplink
+	})
+	watchdogNowFunc = func() time.Time { return now }
+
+	// Gateway returns disallowed server "us-east" when only "us-west" is eligible.
+	disallowedExport := cliAWGExportForEndpoint(t, "$WIREGUARD_CLIENT_PRIVATE_KEY", "us-east", "USA East", "198.51.100.20:51822")
+	installCLIGateway(t, func(path string, req map[string]any) any {
+		return map[string]any{"http_status": 201, "config": disallowedExport, "server_country_code": "us-east"}
+	})
+	info := amnezia.AccountInfo{
+		AvailableCountries: []amnezia.AvailableCountry{
+			{ServerCountryCode: "us-west", ServerCountryCodeL10n: "us", ServerCountryName: "USA West", AvailableProtocols: []string{"awg"}},
+		},
+	}
+	onlyWest := info.CatalogProfiles("awg")
+	if _, _, err := resolveAmneziaRuntimeWithCatalog(context.Background(), cfg, onlyWest[0], onlyWest, "amnezia", "us"); err == nil {
+		t.Fatal("expected refusal when gateway returns excluded/disallowed server_country_code")
+	}
+
+	// Watchdog sidecar_log offline gate: must NOT poison endpoint or server cooldown while offline.
+	watchdogHasPhysicalUplinkFunc = func() bool { return false }
+	cur := session.CurrentSession{
+		ID: "sess-off", Engine: config.EngineAWG, ProfileID: "amnezia-us-west",
+		ProfileEndpoint: "198.51.100.10:51821", ResolvedServer: "amnezia", ResolvedAlias: "us",
+	}
+	if err := session.SaveCurrent(cfg.CacheDir, cur); err != nil {
+		t.Fatal(err)
+	}
+	_, wdCfg := stackCLIConfig(t)
+	wdCfg.CacheDir = cfg.CacheDir
+	wdCfg.Servers["amnezia"] = config.ServerConfig{
+		CacheDir: cfg.CacheDir,
+		Engine:   &config.EngineConfig{Type: config.EngineAWG},
+		Profiles: map[string]config.ProfileConfig{"us": {Selector: "amnezia-us-west"}},
+	}
+	markMemberAWGEndpointDeadIfClassified(wdCfg, stack.MemberState{
+		Spec:      stack.MemberSpec{Server: "amnezia", Profile: "us", Role: "egress"},
+		SessionID: "sess-off",
+	}, "sidecar_log: awg-proxy handshake timeout")
+	if awg.IsEndpointOnCooldown(cfg.CacheDir, "198.51.100.10:51821", now) || awg.IsServerOnCooldown(cfg.CacheDir, "us-west", now) {
+		t.Fatal("offline sidecar_log failure must NOT poison endpoint or server cooldown")
+	}
+}

@@ -447,6 +447,38 @@ func (c *Coordinator) activate(ctx context.Context, specs []MemberSpec, prior []
 		report.Transitions = append(report.Transitions, report.State)
 		m, startErr := p.Start(ctx, prepared, r, d)
 		m.Spec = spec
+		if startErr != nil && errors.Is(startErr, ErrStartOutcomeUnknown) {
+			// When a provider cannot confirm whether a start actually spawned
+			// (e.g. lost helper RPC reply), preserve the unresolved member and
+			// return RollbackFailed so callers like `up --replace` never launch
+			// a second egress alongside an unknown running session.
+			unresolved := m
+			unresolved.Spec = spec
+			unresolved.Active = true
+			unresolved.Status = "unknown"
+			unresolved.Error = startErr.Error()
+			se := refusal(RollbackFailed, report.State, spec.Selector, startErr)
+			priorWithUnresolved := append(append([]MemberState(nil), prior...), unresolved)
+			err = c.rollback(ctx, started, se, priorWithUnresolved)
+			if se.Code != RollbackFailed {
+				se.Code = RollbackFailed
+			}
+			report.Verdict = VerdictRefuse
+			report.RolledBack = se.RolledBack
+			report.Members = append([]MemberState(nil), priorWithUnresolved...)
+			for _, sm := range started {
+				rolledBack := false
+				for _, selector := range se.RolledBack {
+					if selector == sm.Spec.Selector {
+						rolledBack = true
+					}
+				}
+				if !rolledBack {
+					report.Members = append(report.Members, sm)
+				}
+			}
+			return report, err
+		}
 		// Providers must return their partial session on an ambiguous failed start.
 		if startErr == nil || m.Active || m.SessionID != "" || m.PID > 0 {
 			started = append(started, m)

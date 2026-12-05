@@ -1451,6 +1451,30 @@ func waitForStableStart(current CurrentSession, timeout time.Duration) (int, err
 	}
 }
 
+// StartupReadinessCause distinguishes local host DNS-handoff faults from remote
+// proxy dataplane / DNS resolution timeouts so callers never poison or revoke
+// healthy remote endpoints due to local scutil/handoff issues.
+type StartupReadinessCause string
+
+const (
+	ReadinessCauseUnknown         StartupReadinessCause = ""
+	ReadinessCauseLocalDNSHandoff StartupReadinessCause = "local_dns_handoff"
+	ReadinessCauseProxyDataplane  StartupReadinessCause = "proxy_dataplane"
+	ReadinessCauseDNSResolution   StartupReadinessCause = "dns_resolution"
+)
+
+// StartupReadinessError wraps a startup DNS/proxy readiness timeout with its
+// classified cause while preserving the legacy human-readable message format.
+type StartupReadinessError struct {
+	Cause   StartupReadinessCause
+	Reason  string
+	LogPath string
+}
+
+func (e *StartupReadinessError) Error() string {
+	return fmt.Sprintf("timed out waiting for public DNS readiness (%s); inspect %s", e.Reason, e.LogPath)
+}
+
 func waitForStartupDNSReadiness(current CurrentSession, options StartOptions, timeout, interval time.Duration) error {
 	if !shouldWaitStartupDNSReadiness(current, options) {
 		return nil
@@ -1460,6 +1484,7 @@ func waitForStartupDNSReadiness(current CurrentSession, options StartOptions, ti
 	deadline := time.Now().Add(timeout)
 	consecutiveSuccesses := 0
 	lastIssue := "pending"
+	lastCause := ReadinessCauseUnknown
 	lastLoggedIssue := ""
 	if hasStartupProxyProbe(options) {
 		appendSessionLog(current, logLevelInfo, "startup_readiness_begin hosts=%s proxy_probe=%s->%s timeout=%s method=%s\n",
@@ -1480,7 +1505,7 @@ func waitForStartupDNSReadiness(current CurrentSession, options StartOptions, ti
 			return fmt.Errorf("sing-box exited during startup readiness; inspect %s", current.LogPath)
 		}
 
-		ready, issue := startupDNSReady(current, options, hosts)
+		ready, cause, issue := startupDNSReady(current, options, hosts)
 		if ready {
 			consecutiveSuccesses++
 			if consecutiveSuccesses >= resolveProbeSuccesses {
@@ -1490,6 +1515,7 @@ func waitForStartupDNSReadiness(current CurrentSession, options StartOptions, ti
 		} else {
 			consecutiveSuccesses = 0
 			lastIssue = issue
+			lastCause = cause
 			if issue != "" && issue != lastLoggedIssue {
 				appendSessionLog(current, logLevelDebug, "startup_readiness_pending reason=%s\n", issue)
 				lastLoggedIssue = issue
@@ -1498,7 +1524,11 @@ func waitForStartupDNSReadiness(current CurrentSession, options StartOptions, ti
 
 		if time.Now().After(deadline) {
 			appendSessionLog(current, logLevelWarn, "startup_readiness_failed reason=%s\n", lastIssue)
-			return fmt.Errorf("timed out waiting for public DNS readiness (%s); inspect %s", lastIssue, current.LogPath)
+			return &StartupReadinessError{
+				Cause:   lastCause,
+				Reason:  lastIssue,
+				LogPath: current.LogPath,
+			}
 		}
 		time.Sleep(interval)
 	}
@@ -1537,14 +1567,14 @@ func shouldWaitStartupDNSReadiness(current CurrentSession, options StartOptions)
 		(len(effectiveReadinessHosts(options)) > 0 || hasStartupProxyProbe(options))
 }
 
-func startupDNSReady(current CurrentSession, options StartOptions, hosts []string) (bool, string) {
+func startupDNSReady(current CurrentSession, options StartOptions, hosts []string) (bool, StartupReadinessCause, string) {
 	if current.DNSHandoffMode == dnsHandoffModeScutil {
 		raw, err := startupScutilDNSDump()
 		if err != nil {
-			return false, fmt.Sprintf("scutil --dns: %v", err)
+			return false, ReadinessCauseLocalDNSHandoff, fmt.Sprintf("scutil --dns: %v", err)
 		}
 		if !scutilDNSHandoffVisible(string(raw), current) {
-			return false, fmt.Sprintf("scutil handoff not visible for %s", current.DNSHandoffInterface)
+			return false, ReadinessCauseLocalDNSHandoff, fmt.Sprintf("scutil handoff not visible for %s", current.DNSHandoffInterface)
 		}
 	}
 
@@ -1555,7 +1585,7 @@ func startupDNSReady(current CurrentSession, options StartOptions, hosts []strin
 		err := startupProxyProbe(ctx, proxyAddr, targetAddr)
 		cancel()
 		if err != nil {
-			return false, fmt.Sprintf("proxy %s->%s: %v", proxyAddr, targetAddr, err)
+			return false, ReadinessCauseProxyDataplane, fmt.Sprintf("proxy %s->%s: %v", proxyAddr, targetAddr, err)
 		}
 	}
 
@@ -1564,14 +1594,14 @@ func startupDNSReady(current CurrentSession, options StartOptions, hosts []strin
 		ips, err := startupResolveHost(ctx, host)
 		cancel()
 		if err != nil {
-			return false, fmt.Sprintf("resolve %s: %v", host, err)
+			return false, ReadinessCauseDNSResolution, fmt.Sprintf("resolve %s: %v", host, err)
 		}
 		if len(ips) == 0 {
-			return false, fmt.Sprintf("resolve %s: empty result", host)
+			return false, ReadinessCauseDNSResolution, fmt.Sprintf("resolve %s: empty result", host)
 		}
 	}
 
-	return true, ""
+	return true, ReadinessCauseUnknown, ""
 }
 
 func startupReadinessHosts() []string {

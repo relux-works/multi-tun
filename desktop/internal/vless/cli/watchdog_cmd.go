@@ -104,7 +104,11 @@ func (r *reloadingMonitorCoordinator) currentCoordinator() (*stack.Coordinator, 
 	if err != nil {
 		cfg = r.fallbackCfg
 	}
-	return r.app.buildStackCoordinator(cfg, r.fallbackPath, false)
+	// Disable multi-attempt start retries inside watchdog reconnects: watchdog
+	// already marks the dead endpoint+server before reconnecting (so attempt 1
+	// switches to an uncooled sibling immediately) and must reach cross-provider
+	// failover promptly if the provider remains dead.
+	return r.app.buildStackCoordinatorWithOptions(cfg, r.fallbackPath, false, false)
 }
 
 func (r *reloadingMonitorCoordinator) TrackedMembers(ctx context.Context) ([]stack.MemberState, error) {
@@ -141,7 +145,7 @@ func (r *reloadingMonitorCoordinator) FailoverEgress(ctx context.Context, failed
 	if !permitted {
 		return stack.StackReport{Verdict: stack.VerdictRefuse}, fmt.Errorf("failover candidate %s is not permitted by fail_closed.allowed_tunnels", replacementSelector)
 	}
-	coord, err := r.app.buildStackCoordinator(liveCfg, r.fallbackPath, false)
+	coord, err := r.app.buildStackCoordinatorWithOptions(liveCfg, r.fallbackPath, false, false)
 	if err != nil {
 		return stack.StackReport{}, err
 	}
@@ -761,6 +765,9 @@ func markMemberAWGEndpointDeadIfClassified(cfg config.ProjectConfig, member stac
 	reasonCode := ""
 	switch {
 	case strings.HasPrefix(reason, "sidecar_log:"):
+		if watchdogHasPhysicalUplinkFunc != nil && !watchdogHasPhysicalUplinkFunc() {
+			return
+		}
 		reasonCode = "sidecar_log_handshake"
 	case strings.HasPrefix(reason, "proxy_dataplane_unreachable:"):
 		if watchdogHasPhysicalUplinkFunc != nil && !watchdogHasPhysicalUplinkFunc() {
@@ -821,8 +828,12 @@ func clearMemberAWGEndpointCooldown(cfg config.ProjectConfig, member stack.Membe
 	if ep == "" {
 		ep = awg.EndpointFromRuntimeFile(effective.AWGConfigPath())
 	}
+	now := watchdogNowFunc()
 	if ep != "" {
-		_ = awg.ClearEndpointCooldown(effective.CacheDir, ep, watchdogNowFunc())
+		_ = awg.ClearEndpointCooldown(effective.CacheDir, ep, now)
+	}
+	if code, ok := strings.CutPrefix(strings.TrimSpace(cur.ProfileID), "amnezia-"); ok && code != "" {
+		_ = awg.ClearServerCooldown(effective.CacheDir, code, now)
 	}
 }
 
@@ -833,14 +844,17 @@ func markActiveAWGEndpointDead(effective config.ProjectConfig, cur session.Curre
 	if endpoint == "" {
 		endpoint = awg.EndpointFromRuntimeFile(effective.AWGConfigPath())
 	}
-	if endpoint == "" {
-		return
-	}
 	scope := firstNonEmptyLocal(cur.ResolvedServer+"/"+cur.ResolvedAlias, cur.ResolvedAlias, cur.ResolvedServer)
 	if cur.ResolvedServer == "" || cur.ResolvedAlias == "" {
 		scope = firstNonEmptyLocal(cur.ResolvedAlias, cur.ResolvedServer)
 	}
-	_ = awg.MarkEndpointDead(effective.CacheDir, endpoint, scope, reason, awg.DefaultDeadEndpointCooldown, watchdogNowFunc())
+	now := watchdogNowFunc()
+	if endpoint != "" {
+		_ = awg.MarkEndpointDead(effective.CacheDir, endpoint, scope, reason, awg.DefaultDeadEndpointCooldown, now)
+	}
+	if code, ok := strings.CutPrefix(strings.TrimSpace(cur.ProfileID), "amnezia-"); ok && code != "" {
+		_ = awg.MarkServerDead(effective.CacheDir, code, scope, reason, awg.DefaultDeadEndpointCooldown, now)
+	}
 }
 
 func normalizeDNSIPv4List(values []string) []string {
@@ -1228,13 +1242,18 @@ func stopWatchdog(cfg config.ProjectConfig) (bool, error) {
 	return true, nil
 }
 
-// anyMemberAutoReconnect reports whether any tracked member (active OR currently
-// reconnecting/backing off) has effective auto_reconnect=true.
+// anyMemberAutoReconnect reports whether any tracked member (active, failover,
+// or currently reconnecting/backing off) has effective auto_reconnect=true.
 func anyMemberAutoReconnect(cfg config.ProjectConfig, members []stack.MemberState) bool {
 	for _, m := range members {
 		sel := stack.CanonicalMemberSelector(m.Spec)
 		if enabled, _, _, err := cfg.AutoReconnectFor(sel); err == nil && enabled {
 			return true
+		}
+		if from := strings.TrimSpace(m.FailoverFrom); from != "" {
+			if enabled, _, _, err := cfg.AutoReconnectFor(from); err == nil && enabled {
+				return true
+			}
 		}
 	}
 	return false

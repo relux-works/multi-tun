@@ -433,6 +433,7 @@ func resolveAmneziaRuntimeWithCatalog(ctx context.Context, cfg config.ProjectCon
 
 		candidates := sameCountryAWGCandidates(profile, catalog)
 		now := watchdogNowFunc()
+		candidates = prioritizeUncooledServerCandidates(cfg.CacheDir, candidates, now)
 		var cooledEndpoints []string
 		var lastErr error
 		erroredCandidates := map[string]bool{}
@@ -456,23 +457,50 @@ func resolveAmneziaRuntimeWithCatalog(ctx context.Context, cfg config.ProjectCon
 				return model.Profile{}, nil, amnezia.NewRefusal(amnezia.CodeKeyInvalid, "gateway returned no runnable configuration")
 			}
 			c := negotiated.AWG
+			effectiveCand := cand
+			effectiveCode := serverCode
+			retCode := strings.ToLower(strings.TrimSpace(negotiated.ServerCountryCode))
+			retCountry := strings.ToUpper(strings.TrimSpace(negotiated.CountryCode))
+			candCountry := normalizedGatewayCountry(cand)
+			if (retCode != "" && !strings.EqualFold(retCode, serverCode)) ||
+				(retCountry != "" && candCountry != "" && !strings.EqualFold(retCountry, candCountry)) {
+				matched, ok := findEligibleAWGCandidateByCode(candidates, retCode, candCountry)
+				if !ok {
+					lastErr = amnezia.NewRefusal(
+						amnezia.CodeGatewayError,
+						fmt.Sprintf("gateway returned disallowed server %q (%s) for requested %q", retCode, retCountry, serverCode),
+					)
+					erroredCandidates[strings.ToLower(serverCode)] = true
+					if len(candidates) <= 1 {
+						return model.Profile{}, nil, lastErr
+					}
+					continue
+				}
+				effectiveCand = matched
+				effectiveCode = amnezia.GatewayServerCountryCode(matched)
+			}
 			ep := net.JoinHostPort(strings.TrimSpace(c.EndpointHost), strconv.Itoa(c.EndpointPort))
 			if cfg.CacheDir != "" && ep != "" && awg.IsEndpointOnCooldown(cfg.CacheDir, ep, now) {
 				cooledEndpoints = append(cooledEndpoints, ep)
+				scope := firstNonEmptyLocal(serverName+"/"+aliasName, aliasName, effectiveCode)
+				if serverName == "" || aliasName == "" {
+					scope = firstNonEmptyLocal(aliasName, serverName, effectiveCode)
+				}
+				_ = awg.MarkServerDead(cfg.CacheDir, effectiveCode, scope, "cooled_endpoint_returned", awg.DefaultDeadEndpointCooldown, now)
 				// Best-effort revoke so the gateway releases the dead port assignment
 				// before retrying or trying an alternate same-country gateway profile,
 				// but NEVER revoke a server code that backs a live session or valid LKG.
-				if shouldRevokeAWGServerCode(cfg, serverName, aliasName, cand.ID, serverCode, secretRef, ep, now) {
-					_ = client.RevokeConfig(ctx, *decoded.Gateway, installUUID, serverCode)
+				if shouldRevokeAWGServerCode(cfg, serverName, aliasName, effectiveCand.ID, effectiveCode, secretRef, ep, now) {
+					_ = client.RevokeConfig(ctx, *decoded.Gateway, installUUID, effectiveCode)
 				}
 				continue
 			}
-			if cand.Name == "" {
-				cand.Name = c.Name
+			if effectiveCand.Name == "" {
+				effectiveCand.Name = c.Name
 			}
-			cand.CountryCode, cand.Host, cand.Port = c.CountryCode, c.EndpointHost, c.EndpointPort
-			cand.Protocol, cand.Network = "amnezia-awg", "udp"
-			return cand, c, nil
+			effectiveCand.CountryCode, effectiveCand.Host, effectiveCand.Port = c.CountryCode, c.EndpointHost, c.EndpointPort
+			effectiveCand.Protocol, effectiveCand.Network = "amnezia-awg", "udp"
+			return effectiveCand, c, nil
 		}
 		if len(cooledEndpoints) > 0 {
 			return model.Profile{}, nil, amnezia.NewRefusal(
@@ -500,32 +528,98 @@ func resolveAmneziaRuntimeWithCatalog(ctx context.Context, cfg config.ProjectCon
 }
 
 // shouldRevokeAWGServerCode protects active sessions and valid non-cooled LKG
-// configs sharing the same gateway server code from premature server-side revocation.
+// configs across all aliases sharing the same gateway installation and server
+// code from premature server-side revocation. Fails closed when liveness or
+// LKG protection state cannot be verified.
 func shouldRevokeAWGServerCode(cfg config.ProjectConfig, serverName, aliasName, profileID, serverCode, sourceRef, deadEP string, now time.Time) bool {
 	if strings.TrimSpace(cfg.CacheDir) == "" || strings.TrimSpace(serverCode) == "" {
 		return true
 	}
-	if cur, _, alive, err := currentSessionStateForSelection(cfg.CacheDir, cfg.LaunchOrDefault()); err == nil && alive && cur != nil {
-		if cur.Engine == config.EngineAWG && strings.TrimSpace(cur.ProfileEndpoint) != "" && cur.ProfileEndpoint != deadEP {
-			if strings.EqualFold(strings.TrimPrefix(cur.ProfileID, "amnezia-"), serverCode) {
-				return false
-			}
+	cur, _, alive, err := currentSessionStateForSelection(cfg.CacheDir, cfg.LaunchOrDefault())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		// Fail closed: unknown session liveness must never trigger remote revocation.
+		return false
+	}
+	if alive && cur != nil && cur.Engine == config.EngineAWG {
+		curCode := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(cur.ProfileID)), "amnezia-")
+		if strings.EqualFold(curCode, serverCode) {
+			return false
 		}
 	}
-	if lkg, err := awg.LoadLastKnownGood(cfg.CacheDir, awg.LastKnownGoodQuery{
-		Server:    serverName,
-		Alias:     aliasName,
-		ProfileID: profileID,
-		SourceRef: sourceRef,
-	}); err == nil {
-		lkgEP := strings.TrimSpace(lkg.Runtime.Endpoint)
-		if lkgEP != "" && lkgEP != deadEP && !awg.IsEndpointOnCooldown(cfg.CacheDir, lkgEP, now) {
-			if strings.EqualFold(lkg.ServerCountryCode, serverCode) || strings.EqualFold(strings.TrimPrefix(lkg.ProfileID, "amnezia-"), serverCode) {
-				return false
-			}
-		}
+	protected, perr := awg.HasProtectedLKGForServer(cfg.CacheDir, serverCode, sourceRef, deadEP, now)
+	if perr != nil || protected {
+		return false
 	}
 	return true
+}
+
+func findEligibleAWGCandidateByCode(candidates []model.Profile, serverCode, expectedCountry string) (model.Profile, bool) {
+	code := strings.ToLower(strings.TrimSpace(serverCode))
+	if code == "" {
+		return model.Profile{}, false
+	}
+	for _, p := range candidates {
+		if !strings.EqualFold(strings.TrimSpace(amnezia.GatewayServerCountryCode(p)), code) {
+			continue
+		}
+		if expectedCountry != "" && !strings.EqualFold(normalizedGatewayCountry(p), expectedCountry) {
+			continue
+		}
+		return p, true
+	}
+	return model.Profile{}, false
+}
+
+// prioritizeUncooledServerCandidates stably moves gateway server codes that are
+// NOT currently on server-level cooldown ahead of cooled-down server codes so
+// retries immediately prefer a healthy same-country sibling (e.g. us-east) first.
+// Cooled server codes remain behind uncooled siblings rather than hard-removed
+// so a single-server profile can still request a fresh port after RevokeConfig
+// while dead-endpoint cooldown continues to strictly block known-dead host:port.
+func prioritizeUncooledServerCandidates(cacheDir string, candidates []model.Profile, now time.Time) []model.Profile {
+	if strings.TrimSpace(cacheDir) == "" || len(candidates) <= 1 {
+		return candidates
+	}
+	var healthyCands, cooledCands []model.Profile
+	for _, c := range candidates {
+		code := amnezia.GatewayServerCountryCode(c)
+		if code != "" && awg.IsServerOnCooldown(cacheDir, code, now) {
+			cooledCands = append(cooledCands, c)
+		} else {
+			healthyCands = append(healthyCands, c)
+		}
+	}
+	if len(healthyCands) == 0 || len(cooledCands) == 0 {
+		return candidates
+	}
+	return append(healthyCands, cooledCands...)
+}
+
+// revokeAWGServerConfigBestEffort revokes a gateway server assignment after a
+// freshly negotiated endpoint fails startup readiness, while protecting any
+// active session or valid non-cooled LKG sharing that server code.
+func revokeAWGServerConfigBestEffort(ctx context.Context, cfg config.ProjectConfig, serverName, aliasName, profileID, serverCode, deadEP string, now time.Time) {
+	if strings.TrimSpace(serverCode) == "" || cfg.SourceMode() != config.SourceModeAmnezia {
+		return
+	}
+	secret, secretRef, err := resolveConfiguredSourceSecret(ctx, cfg)
+	if err != nil {
+		return
+	}
+	decoded, err := amnezia.DecodeKey(secret)
+	if err != nil || decoded.Gateway == nil {
+		return
+	}
+	if !shouldRevokeAWGServerCode(cfg, serverName, aliasName, profileID, serverCode, secretRef, deadEP, now) {
+		return
+	}
+	installUUID, err := amnezia.LoadOrCreateInstallationUUID(cfg.CacheDir)
+	if err != nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_ = amneziaGatewayClientFunc().RevokeConfig(rctx, *decoded.Gateway, installUUID, serverCode)
 }
 
 func sameCountryAWGCandidates(primary model.Profile, catalog []model.Profile) []model.Profile {

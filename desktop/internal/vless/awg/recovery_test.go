@@ -273,3 +273,92 @@ func TestDeadEndpointCooldownExpiryClearConcurrencyAndExtraction(t *testing.T) {
 		t.Fatal("ReadPrivateRuntimeConfig(0644) must fail")
 	}
 }
+
+// Claim: server-level cooldowns persist in a dedicated 0600 store isolated from
+// endpoint cooldown writes, respect TTL expiry and explicit clearing, evict the
+// oldest entries beyond maxDeadEndpointEntries, and cross-alias LKG scanning
+// protects any server code still backed by a valid non-cooled LKG record.
+func TestServerCooldownMarkClearExpiryAndEviction(t *testing.T) {
+	t.Parallel()
+
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	t0 := time.Date(2026, 12, 5, 20, 0, 0, 0, time.UTC)
+
+	if err := MarkServerDead(cacheDir, "us-west", "amnezia/us", "awg_handshake_timeout", 10*time.Minute, t0); err != nil {
+		t.Fatalf("MarkServerDead() error = %v", err)
+	}
+	st, err := os.Lstat(DeadServersPath(cacheDir))
+	if err != nil {
+		t.Fatalf("Lstat(DeadServersPath) error = %v", err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("DeadServersPath perms = %04o, want 0600", st.Mode().Perm())
+	}
+	// Endpoint cooldown writes must never clobber server cooldowns (separate store).
+	if err := MarkEndpointDead(cacheDir, "198.51.100.10:51821", "amnezia/us", "awg_handshake_timeout", 10*time.Minute, t0); err != nil {
+		t.Fatalf("MarkEndpointDead() error = %v", err)
+	}
+	if !IsServerOnCooldown(cacheDir, "US-WEST", t0.Add(5*time.Minute)) {
+		t.Fatal("expected server cooldown active within TTL (case-insensitive)")
+	}
+	if IsServerOnCooldown(cacheDir, "us-east", t0.Add(5*time.Minute)) {
+		t.Fatal("sibling server must not be on cooldown")
+	}
+	if IsServerOnCooldown(cacheDir, "us-west", t0.Add(10*time.Minute+time.Second)) {
+		t.Fatal("expected server cooldown expired after TTL")
+	}
+	if err := ClearServerCooldown(cacheDir, "us-west", t0.Add(time.Minute)); err != nil {
+		t.Fatalf("ClearServerCooldown() error = %v", err)
+	}
+	if IsServerOnCooldown(cacheDir, "us-west", t0.Add(time.Minute)) {
+		t.Fatal("expected ClearServerCooldown to remove server entry")
+	}
+
+	// Eviction bound: inserting maxDeadEndpointEntries+5 server codes must evict oldest entries.
+	evictDir := filepath.Join(t.TempDir(), "evict")
+	for i := 0; i < maxDeadEndpointEntries+5; i++ {
+		code := fmt.Sprintf("srv-%03d", i)
+		ttl := time.Duration(i+1) * time.Minute
+		if err := MarkServerDead(evictDir, code, "amnezia/us", "timeout", ttl, t0); err != nil {
+			t.Fatalf("MarkServerDead(%s) error = %v", code, err)
+		}
+	}
+	store := loadDeadServerStore(evictDir, t0)
+	if len(store.Servers) != maxDeadEndpointEntries {
+		t.Fatalf("len(store.Servers) = %d, want %d", len(store.Servers), maxDeadEndpointEntries)
+	}
+	if IsServerOnCooldown(evictDir, "srv-000", t0) {
+		t.Fatal("oldest server cooldown entry should have been evicted")
+	}
+	if !IsServerOnCooldown(evictDir, fmt.Sprintf("srv-%03d", maxDeadEndpointEntries+4), t0) {
+		t.Fatal("newest server cooldown entry should survive eviction")
+	}
+
+	// Cross-alias LKG protection scan: valid LKG on alias-b protects us-west from revocation.
+	lkgDir := filepath.Join(t.TempDir(), "lkg-scan")
+	rt := RuntimeConfig{
+		Listen:              "127.0.0.1:20809",
+		Endpoint:            "198.51.100.10:51820",
+		Addresses:           []string{"10.8.1.2/32"},
+		DNS:                 []string{"1.1.1.1"},
+		MTU:                 1280,
+		PrivateKey:          "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=",
+		PublicKey:           "YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI=",
+		PresharedKey:        "Y2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2M=",
+		AllowedIPs:          []string{"0.0.0.0/0"},
+		PersistentKeepalive: "25",
+	}
+	if err := SaveLastKnownGood(lkgDir, LastKnownGoodRecord{
+		Server: "amnezia", Alias: "backup-us", ProfileID: "amnezia-us-west",
+		CountryCode: "US", ServerCountryCode: "us-west", SourceRef: "keychain://wave-tun/amnezia/key",
+		SavedAt: t0, Runtime: rt,
+	}); err != nil {
+		t.Fatalf("SaveLastKnownGood() error = %v", err)
+	}
+	if ok, err := HasProtectedLKGForServer(lkgDir, "us-west", "keychain://wave-tun/amnezia/key", "198.51.100.10:51821", t0); err != nil || !ok {
+		t.Fatalf("HasProtectedLKGForServer(cross-alias) = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := HasProtectedLKGForServer(lkgDir, "us-east", "keychain://wave-tun/amnezia/key", "198.51.100.10:51821", t0); err != nil || ok {
+		t.Fatalf("HasProtectedLKGForServer(unrelated server) = (%v, %v), want (false, nil)", ok, err)
+	}
+}

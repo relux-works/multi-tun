@@ -363,6 +363,15 @@ func (a *App) runRender(args []string) int {
 		fmt.Fprintf(a.stderr, "warning: %s\n", warning)
 	}
 
+	if *outputPath == "" {
+		unlock, lerr := acquireLegacySessionLock(context.Background(), cfg.CacheDir)
+		if lerr != nil {
+			fmt.Fprintf(a.stderr, "render failed: %v\n", lerr)
+			return 1
+		}
+		defer unlock()
+	}
+
 	prepared, err := a.prepareStart(cfg, startOptions{
 		configPath:      *configPath,
 		serverName:      selectionOptions.Server,

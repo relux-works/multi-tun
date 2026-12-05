@@ -53,6 +53,10 @@ func providerKind(s config.ServerConfig) stack.ProviderKind {
 	return stack.ProviderVLESS
 }
 func (a *App) buildStackCoordinator(cfg config.ProjectConfig, path string, refresh bool) (*stack.Coordinator, error) {
+	return a.buildStackCoordinatorWithOptions(cfg, path, refresh, true)
+}
+
+func (a *App) buildStackCoordinatorWithOptions(cfg config.ProjectConfig, path string, refresh, allowAWGStartRetry bool) (*stack.Coordinator, error) {
 	oc := &stack.OpenConnectProvider{Config: cfg, ProgressWriter: a.stderr}
 	resolver := func(ctx context.Context, selector string) (stack.MemberSpec, error) {
 		spec, err := stack.ParseSelector(selector)
@@ -77,7 +81,7 @@ func (a *App) buildStackCoordinator(cfg config.ProjectConfig, path string, refre
 		providers[kind] = &stack.TunProvider{ProviderKind: kind,
 			PrepareFunc: func(ctx context.Context, spec stack.MemberSpec, peers []stack.PreparedMember) (stack.PreparedMember, error) {
 				r, d := stack.MergeFragments(peers)
-				payload, err := a.prepareStackTUN(ctx, cfg, path, spec, r, d, refresh)
+				payload, err := a.prepareStackTUNWithOptions(ctx, cfg, path, spec, r, d, refresh, false, allowAWGStartRetry)
 				if err != nil {
 					return stack.PreparedMember{}, err
 				}
@@ -94,14 +98,17 @@ func (a *App) buildStackCoordinator(cfg config.ProjectConfig, path string, refre
 				if err := restoreFiles(payload.rendered); err != nil {
 					return stack.MemberState{}, errors.Join(err, restoreFiles(payload.previous))
 				}
-				started, err := a.startPrepared(payload.cfg, payload.prepared)
+				started, err := a.startPreparedContext(ctx, payload.cfg, payload.prepared)
 				m := stackTUNState(prepared.Spec, &started, "active", err == nil)
 				if err != nil {
+					outcomeUnknown := started.ID == "" && started.PID == 0 && len(started.Sidecars) == 0 && !errors.Is(err, session.ErrNothingStarted)
+					if outcomeUnknown {
+						// Do NOT overwrite rendered artifacts when launch outcome is
+						// unknown: the helper may have started the session.
+						return m, errors.Join(err, stack.ErrStartOutcomeUnknown)
+					}
 					if restoreErr := restoreFiles(payload.previous); restoreErr != nil {
 						err = errors.Join(err, restoreErr)
-					}
-					if started.ID == "" && started.PID == 0 && len(started.Sidecars) == 0 && !errors.Is(err, session.ErrNothingStarted) {
-						err = errors.Join(err, stack.ErrStartOutcomeUnknown)
 					}
 					return m, err
 				}
@@ -188,9 +195,9 @@ func explicitOverlay(r stack.RoutingFragment, d stack.DNSFragment) singbox.Rende
 	return singbox.RenderOptions{OverlayDNS: &singbox.OverlayDNS{Domains: append([]string(nil), d.Domains...), BypassDomains: append([]string(nil), d.BypassDomains...), Nameservers: append([]string(nil), d.Nameservers...), RouteExcludes: append([]string(nil), r.RouteExcludes...), Interface: d.Interface}}
 }
 func (a *App) prepareStackTUN(ctx context.Context, root config.ProjectConfig, path string, spec stack.MemberSpec, r stack.RoutingFragment, d stack.DNSFragment, refresh bool) (stackTUNPrepared, error) {
-	return a.prepareStackTUNWithOptions(ctx, root, path, spec, r, d, refresh, false)
+	return a.prepareStackTUNWithOptions(ctx, root, path, spec, r, d, refresh, false, true)
 }
-func (a *App) prepareStackTUNWithOptions(ctx context.Context, root config.ProjectConfig, path string, spec stack.MemberSpec, r stack.RoutingFragment, d stack.DNSFragment, refresh, reuseActiveAWG bool) (stackTUNPrepared, error) {
+func (a *App) prepareStackTUNWithOptions(ctx context.Context, root config.ProjectConfig, path string, spec stack.MemberSpec, r stack.RoutingFragment, d stack.DNSFragment, refresh, reuseActiveAWG, allowAWGStartRetry bool) (stackTUNPrepared, error) {
 	if err := ctx.Err(); err != nil {
 		return stackTUNPrepared{}, err
 	}
@@ -205,7 +212,7 @@ func (a *App) prepareStackTUNWithOptions(ctx context.Context, root config.Projec
 		return stackTUNPrepared{}, err
 	}
 	overlay := explicitOverlay(r, d)
-	prepared, err := a.prepareStartContext(ctx, effective, (startOptions{configPath: path, serverName: spec.Server, configProfile: spec.Profile, refresh: refresh, refreshSet: true, reuseActiveAWG: reuseActiveAWG, renderOptions: &overlay, routingFragment: &r}).withEffectiveSelection(sel))
+	prepared, err := a.prepareStartContext(ctx, effective, (startOptions{configPath: path, serverName: spec.Server, configProfile: spec.Profile, refresh: refresh, refreshSet: true, reuseActiveAWG: reuseActiveAWG, disableAWGRetry: !allowAWGStartRetry, renderOptions: &overlay, routingFragment: &r}).withEffectiveSelection(sel))
 	if err == nil {
 		err = preflightReplacement(prepared)
 	}
@@ -280,7 +287,7 @@ func (a *App) refreshStackProtection(cfg config.ProjectConfig, started session.C
 	}
 }
 func (a *App) reconcileStackTUN(ctx context.Context, root config.ProjectConfig, path string, spec stack.MemberSpec, r stack.RoutingFragment, d stack.DNSFragment) (stack.MemberState, error) {
-	payload, err := a.prepareStackTUNWithOptions(ctx, root, path, spec, r, d, false, true)
+	payload, err := a.prepareStackTUNWithOptions(ctx, root, path, spec, r, d, false, true, false)
 	if err != nil {
 		return stack.MemberState{}, err
 	}
@@ -292,7 +299,7 @@ func (a *App) reconcileStackTUN(ctx context.Context, root config.ProjectConfig, 
 	if err != nil {
 		return stackTUNState(spec, stopped, state, true), errors.Join(err, restoreFiles(payload.previous))
 	}
-	started, startErr := a.startPrepared(cfg, payload.prepared)
+	started, startErr := a.startPreparedContext(ctx, cfg, payload.prepared)
 	if startErr != nil {
 		if cleanupErr := stopFailedReplacement(cfg.CacheDir, cfg.LaunchOrDefault(), started, startErr, 5*time.Second); cleanupErr != nil {
 			return stackTUNState(spec, &started, "failed", true), errors.Join(startErr, cleanupErr)
@@ -400,7 +407,9 @@ func (a *App) maybeStackStart(args []string) (bool, int) {
 	}
 	coordinator, err := newStackCoordinatorCLI(a, cfg, *path, *refresh)
 	if err != nil {
-		return true, a.printStackResult("start", stack.StackReport{}, err)
+		code := a.printStackResult("start", stack.StackReport{}, err)
+		a.warnIfFailClosedBlocking(cfg)
+		return true, code
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -412,7 +421,11 @@ func (a *App) maybeStackStart(args []string) (bool, int) {
 			}
 		}
 	}
-	return true, a.printStackResult("start", report, err)
+	code := a.printStackResult("start", report, err)
+	if err != nil {
+		a.warnIfFailClosedBlocking(cfg)
+	}
+	return true, code
 }
 func (a *App) runStackMember(command string, args []string) int {
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
@@ -445,7 +458,9 @@ func (a *App) runStackMember(command string, args []string) int {
 	}
 	coordinator, err := newStackCoordinatorCLI(a, cfg, *path, *refresh)
 	if err != nil {
-		return a.printStackResult(command, stack.StackReport{}, err)
+		code := a.printStackResult(command, stack.StackReport{}, err)
+		a.warnIfFailClosedBlocking(cfg)
+		return code
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -459,13 +474,19 @@ func (a *App) runStackMember(command string, args []string) int {
 				}
 			}
 		}
-	} else {
-		report, err = coordinator.Down(ctx, fs.Arg(0), stack.DownOptions{Force: *force, Timeout: *timeout})
-		if err == nil && !anyMemberAutoReconnect(cfg, report.Members) {
-			_, _ = stopWatchdogFunc(cfg)
+		code := a.printStackResult(command, report, err)
+		if err != nil {
+			a.warnIfFailClosedBlocking(cfg)
 		}
+		return code
 	}
-	return a.printStackResult(command, report, err)
+	report, err = coordinator.Down(ctx, fs.Arg(0), stack.DownOptions{Force: *force, Timeout: *timeout})
+	if err == nil && !anyMemberAutoReconnect(cfg, report.Members) {
+		_, _ = stopWatchdogFunc(cfg)
+	}
+	code := a.printStackResult(command, report, err)
+	a.warnIfFailClosedBlocking(cfg)
+	return code
 }
 func (a *App) printStackResult(command string, report stack.StackReport, err error) int {
 	if err != nil {
@@ -500,6 +521,12 @@ func (a *App) writeHumanStackReport(command string, report stack.StackReport) {
 		extra := ""
 		if m.PAC != "" {
 			extra = "  pac=" + m.PAC
+		}
+		if from := strings.TrimSpace(m.FailoverFrom); from != "" {
+			extra += "  failover_from=" + from
+			if reason := strings.TrimSpace(m.FailoverReason); reason != "" {
+				extra += "  failover_reason=" + reason
+			}
 		}
 		fmt.Fprintf(a.stdout, "  %s [%-7s] %-22s %-9s iface=%-8s pid=%-6d kind=%s%s\n",
 			bullet, m.Spec.Role, m.Spec.Selector, m.Status, iface, m.PID, m.Spec.Kind, extra)
@@ -542,7 +569,9 @@ func (a *App) maybeStackStop(path, server string, args []string, force bool, tim
 	}
 	coordinator, err := newStackCoordinatorCLI(a, cfg, path, false)
 	if err != nil {
-		return true, a.printStackResult("stop", stack.StackReport{}, err)
+		code := a.printStackResult("stop", stack.StackReport{}, err)
+		a.warnIfFailClosedBlocking(cfg)
+		return true, code
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -557,15 +586,21 @@ func (a *App) maybeStackStop(path, server string, args []string, force bool, tim
 		report, err = coordinator.StopStack(ctx, stack.DownOptions{Force: force, Timeout: timeout})
 	}
 	if err != nil {
-		return true, a.printStackResult("stop", report, err)
+		code := a.printStackResult("stop", report, err)
+		a.warnIfFailClosedBlocking(cfg)
+		return true, code
 	}
 	if selected == "" {
 		// Retain the legacy cache scan for sessions lacking a stack record.
 		if _, err := stopConfiguredSessions(path, force, timeout); err != nil {
-			return true, a.printStackResult("stop", report, err)
+			code := a.printStackResult("stop", report, err)
+			a.warnIfFailClosedBlocking(cfg)
+			return true, code
 		}
 	}
-	return true, a.printStackResult("stop", report, nil)
+	code := a.printStackResult("stop", report, nil)
+	a.warnIfFailClosedBlocking(cfg)
+	return true, code
 }
 func (a *App) runPACServe(args []string) int {
 	options, err := openconnect.ParsePACServeArgs(args)

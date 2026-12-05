@@ -1467,3 +1467,210 @@ func TestMonitorAutomaticEgressFailoverAndExhaustion(t *testing.T) {
 		}
 	})
 }
+
+// Claim: when an explicitly requested egress fails during StartStack, partial
+// overlays are rolled back cleanly and StartStack NEVER silently substitutes
+// another configured egress provider.
+func TestStartStackFailureRollsBackPartialOverlayWithoutCrossProviderSubstitution(t *testing.T) {
+	t.Parallel()
+
+	log := &eventLog{}
+	oc := newReconnectFakeProvider(ProviderOpenConnect, log)
+	awgProv := newReconnectFakeProvider(ProviderAmneziaAWG, log)
+	vlessProv := newReconnectFakeProvider(ProviderVLESS, log)
+	specs := map[string]MemberSpec{
+		"corp-overlay/outside": {Selector: "corp-overlay/outside", Server: "corp-overlay", Profile: "outside", Kind: ProviderOpenConnect, Role: "overlay"},
+		"egress-a/us":          {Selector: "egress-a/us", Server: "egress-a", Profile: "us", Kind: ProviderAmneziaAWG, Role: "egress"},
+		"egress-b/us":          {Selector: "egress-b/us", Server: "egress-b", Profile: "us", Kind: ProviderVLESS, Role: "egress"},
+	}
+	coord := NewCoordinator(CoordinatorOptions{
+		Providers: map[ProviderKind]TunnelProvider{
+			ProviderOpenConnect: oc,
+			ProviderAmneziaAWG:  awgProv,
+			ProviderVLESS:       vlessProv,
+		},
+		Resolve: func(_ context.Context, sel string) (MemberSpec, error) {
+			if s, ok := specs[sel]; ok {
+				return s, nil
+			}
+			return MemberSpec{}, fmt.Errorf("unknown selector %q", sel)
+		},
+		Configured: []MemberSpec{specs["corp-overlay/outside"], specs["egress-a/us"], specs["egress-b/us"]},
+		StatePath:  filepath.Join(t.TempDir(), "active-stack.json"),
+	})
+
+	awgProv.failStarts["egress-a"] = 1
+	report, err := coord.StartStack(context.Background(), []string{"corp-overlay/outside", "egress-a/us"}, StartStackOptions{})
+	if err == nil {
+		t.Fatal("expected StartStack failure when explicitly requested egress fails")
+	}
+	if report.Verdict != VerdictRefuse || !slices.Contains(report.RolledBack, "corp-overlay/outside") {
+		t.Fatalf("expected clean overlay rollback, got report=%+v err=%v", report, err)
+	}
+	events := log.all()
+	if !slices.Contains(events, "stop:corp-overlay/outside") {
+		t.Fatalf("expected partial overlay to be stopped on failed start: %v", events)
+	}
+	if slices.Contains(events, "start:egress-b/us") || slices.Contains(events, "prepare:egress-b/us") {
+		t.Fatalf("explicit start must NEVER silently substitute another provider: %v", events)
+	}
+	st, serr := coord.Status(context.Background())
+	if serr != nil || st.State != StateIdle {
+		t.Fatalf("expected idle stack after rollback, got st=%+v err=%v", st, serr)
+	}
+}
+
+// Claim: when `Up --replace` receives ErrStartOutcomeUnknown from the new
+// egress provider, activate returns RollbackFailed, preserves the unresolved
+// replacement member in state, and NEVER reactivates the previous egress.
+func TestUpReplaceUnknownOutcomeDoesNotReactivatePreviousEgress(t *testing.T) {
+	t.Parallel()
+
+	log := &eventLog{}
+	prevProv := newReconnectFakeProvider(ProviderVLESS, log)
+	unknownProv := &dir061UnknownStartProvider{kind: ProviderAmneziaAWG, log: log}
+	specs := map[string]MemberSpec{
+		"egress-old/us": {Selector: "egress-old/us", Server: "egress-old", Profile: "us", Kind: ProviderVLESS, Role: "egress"},
+		"egress-new/us": {Selector: "egress-new/us", Server: "egress-new", Profile: "us", Kind: ProviderAmneziaAWG, Role: "egress"},
+	}
+	statePath := filepath.Join(t.TempDir(), "active-stack.json")
+	coord := NewCoordinator(CoordinatorOptions{
+		Providers: map[ProviderKind]TunnelProvider{
+			ProviderVLESS:      prevProv,
+			ProviderAmneziaAWG: unknownProv,
+		},
+		Resolve: func(_ context.Context, sel string) (MemberSpec, error) {
+			if s, ok := specs[sel]; ok {
+				return s, nil
+			}
+			return MemberSpec{}, fmt.Errorf("unknown selector %q", sel)
+		},
+		Configured: []MemberSpec{specs["egress-old/us"], specs["egress-new/us"]},
+		StatePath:  statePath,
+	})
+
+	if _, err := coord.StartStack(context.Background(), []string{"egress-old/us"}, StartStackOptions{}); err != nil {
+		t.Fatalf("initial StartStack() error = %v", err)
+	}
+	log.mu.Lock()
+	log.events = nil
+	log.mu.Unlock()
+
+	_, err := coord.Up(context.Background(), "egress-new/us", UpOptions{Replace: true})
+	var se *StackError
+	if !errors.As(err, &se) || se.Code != RollbackFailed {
+		t.Fatalf("expected RollbackFailed on ErrStartOutcomeUnknown, got err=%v", err)
+	}
+	events := log.all()
+	if slices.Contains(events, "start:egress-old/us") {
+		t.Fatalf("Up --replace must NEVER reactivate old egress on ErrStartOutcomeUnknown: %v", events)
+	}
+	saved, serr := readState(statePath)
+	if serr != nil {
+		t.Fatalf("readState() error = %v", serr)
+	}
+	foundUnknown := false
+	for _, m := range saved.Members {
+		if m.Spec.Server == "egress-new" && m.Status == "unknown" {
+			foundUnknown = true
+		}
+	}
+	if !foundUnknown {
+		t.Fatalf("expected unresolved replacement persisted as unknown, got %+v", saved.Members)
+	}
+}
+
+type dir061UnknownStartProvider struct {
+	kind ProviderKind
+	log  *eventLog
+}
+
+func (u *dir061UnknownStartProvider) Kind() ProviderKind { return u.kind }
+func (u *dir061UnknownStartProvider) Prepare(_ context.Context, s MemberSpec, _ []PreparedMember) (PreparedMember, error) {
+	u.log.add("prepare:" + s.Selector)
+	return PreparedMember{Spec: s}, nil
+}
+func (u *dir061UnknownStartProvider) Start(_ context.Context, m PreparedMember, _ RoutingFragment, _ DNSFragment) (MemberState, error) {
+	u.log.add("start:" + m.Spec.Selector)
+	return MemberState{Spec: m.Spec}, errors.Join(errors.New("lost helper RPC reply"), ErrStartOutcomeUnknown)
+}
+func (u *dir061UnknownStartProvider) Stop(_ context.Context, s MemberSpec, _ bool, _ time.Duration) (MemberState, error) {
+	u.log.add("stop:" + s.Selector)
+	return MemberState{Spec: s}, nil
+}
+func (u *dir061UnknownStartProvider) Status(_ context.Context, s MemberSpec) (MemberState, error) {
+	return MemberState{Spec: s, Active: false, Status: "inactive"}, nil
+}
+
+// Claim: after watchdog fails over from an auto_reconnect-enabled primary to a
+// backup egress whose own auto_reconnect is false, Monitor.CheckOnce preserves
+// effective AutoReconnect via persisted FailoverFrom (including across monitor
+// restarts) so a subsequent backup failure triggers reverse failover cleanly.
+func TestMonitorBidirectionalFailoverPreservesAutoReconnectViaFailoverFrom(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 5, 22, 0, 0, 0, time.UTC)
+	coord := &failoverTestCoordinator{
+		members: []MemberState{{
+			Spec:           MemberSpec{Selector: "phantombot/us", Server: "phantombot", Profile: "us", Kind: ProviderVLESS, Role: "egress"},
+			Active:         true,
+			Status:         "active",
+			SessionID:      "sess-pb-1",
+			FailoverFrom:   "amnezia/us",
+			FailoverReason: "proxy_dataplane_unreachable",
+			FailoverAt:     now.Add(-2 * time.Minute),
+		}},
+		recErr: errors.New("phantombot dead"),
+	}
+	healthy := true
+	newMon := func() *Monitor {
+		return NewMonitor(MonitorOptions{
+			Coordinator: coord,
+			Now:         func() time.Time { return now },
+			Jitter:      func(base, minD, maxD time.Duration) time.Duration { return base },
+			Policy: func() MonitorPolicy {
+				return MonitorPolicy{CheckInterval: 5 * time.Second, InitialBackoff: 2 * time.Second, MaxBackoff: 10 * time.Second, FailureThreshold: 1, StableResetAfter: time.Minute}
+			},
+			// Only the original primary (amnezia/us) has auto_reconnect enabled.
+			IsAutoReconnectEnabled: func(sel string) bool { return sel == "amnezia/us" },
+			FailoverCandidates: func(sel string) []string {
+				if sel == "phantombot/us" {
+					return []string{"amnezia/us"}
+				}
+				return []string{"phantombot/us"}
+			},
+			FailoverThreshold: 1,
+			HealthCheck: func(_ context.Context, m MemberState, _ *LogCursor) HealthResult {
+				if healthy {
+					return HealthResult{Healthy: true}
+				}
+				return HealthResult{Healthy: false, Reason: "proxy_dataplane_unreachable"}
+			},
+		})
+	}
+
+	// Simulate fresh watchdog start observing persisted FailoverFrom while healthy: must NOT exit idle.
+	mon := newMon()
+	idle, err := mon.CheckOnce(context.Background())
+	if err != nil {
+		t.Fatalf("CheckOnce(healthy) error = %v", err)
+	}
+	if idle {
+		t.Fatal("Monitor must NOT treat failover-active egress as idle when FailoverFrom has auto_reconnect")
+	}
+
+	// Now backup fails -> reverse failover back to amnezia/us must trigger.
+	healthy = false
+	now = now.Add(10 * time.Second)
+	monRestarted := newMon()
+	idle, err = monRestarted.CheckOnce(context.Background())
+	if err != nil {
+		t.Fatalf("CheckOnce(failed backup) error = %v", err)
+	}
+	if idle {
+		t.Fatal("restarted Monitor must remain non-idle after failover")
+	}
+	if !slices.Contains(coord.failovers, "phantombot/us->amnezia/us") {
+		t.Fatalf("expected reverse failover phantombot/us->amnezia/us, got %v", coord.failovers)
+	}
+}

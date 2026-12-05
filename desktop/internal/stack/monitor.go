@@ -243,6 +243,11 @@ func (m *Monitor) CheckOnce(ctx context.Context) (bool, error) {
 		autoEnabled := false
 		if m.opts.IsAutoReconnectEnabled != nil {
 			autoEnabled = m.opts.IsAutoReconnectEnabled(selector)
+			// Preserve bidirectional failover supervision when the active egress
+			// was started via failover from an auto_reconnect-enabled primary.
+			if !autoEnabled && member.FailoverFrom != "" {
+				autoEnabled = m.opts.IsAutoReconnectEnabled(member.FailoverFrom)
+			}
 		}
 		if autoEnabled {
 			anyAutoReconnect = true

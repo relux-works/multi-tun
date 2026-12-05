@@ -472,22 +472,22 @@ func TestReconcileStackTUNReusesActiveAWGConfigWithoutNegotiate(t *testing.T) {
 		t.Fatal(err)
 	}
 	// (a) Non-reconcile start/recovery (reuseActiveAWG=false) must NOT reuse.
-	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: false}); ok {
+	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: false}, nil); ok {
 		t.Fatal("tryReuseActiveAWGRuntime must return false when reuseActiveAWG=false")
 	}
 	// (b) Different profile alias must NOT reuse.
-	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us-east", reuseActiveAWG: true}); ok {
+	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us-east", reuseActiveAWG: true}, nil); ok {
 		t.Fatal("tryReuseActiveAWGRuntime must refuse alias mismatch")
 	}
 	// (c) Dead session must NOT reuse.
 	sessAlive = false
-	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: true}); ok {
+	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: true}, nil); ok {
 		t.Fatal("tryReuseActiveAWGRuntime must refuse inactive session")
 	}
 	sessAlive = true
 	// (d) Endpoint mismatch between live session and overwritten awg.json must NOT reuse.
 	activeSess.ProfileEndpoint = "198.51.100.99:51829"
-	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: true}); ok {
+	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: true}, nil); ok {
 		t.Fatal("tryReuseActiveAWGRuntime must refuse mismatched session vs awg.json endpoint")
 	}
 	activeSess.ProfileEndpoint = "198.51.100.10:51820"
@@ -495,15 +495,34 @@ func TestReconcileStackTUNReusesActiveAWGConfigWithoutNegotiate(t *testing.T) {
 	if err := awg.MarkEndpointDead(eff.CacheDir, "198.51.100.10:51820", "amnezia/us", "handshake_timeout", time.Hour, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: true}); ok {
+	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: true}, nil); ok {
 		t.Fatal("tryReuseActiveAWGRuntime must refuse endpoint on cooldown")
 	}
 	_ = awg.ClearEndpointCooldown(eff.CacheDir, "198.51.100.10:51820", time.Now().UTC())
-	// (f) World-readable AWG config permissions must NOT be reused.
+	// (f) Active sibling profile must carry its true ID/server code and respect eligibleCatalog exclusions.
+	eastCatalog := model.Profile{
+		ID: "amnezia-us-east", Name: "USA East", CountryCode: "US",
+		Query: map[string]string{"amnezia_gateway": "v2", "amnezia_server_country_code": "us-east", "amnezia_service_protocol": "awg"},
+	}
+	activeSess.ProfileID = "amnezia-us-east"
+	activeSess.ProfileName = "USA East"
+	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: true}, []model.Profile{catalogProfile}); ok {
+		t.Fatal("tryReuseActiveAWGRuntime must refuse active sibling excluded from eligibleCatalog")
+	}
+	reusedEast, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: true}, []model.Profile{catalogProfile, eastCatalog})
+	if !ok {
+		t.Fatal("tryReuseActiveAWGRuntime should reuse eligible active sibling")
+	}
+	if reusedEast.ID != "amnezia-us-east" || reusedEast.Query["amnezia_server_country_code"] != "us-east" {
+		t.Fatalf("tryReuseActiveAWGRuntime ran East under wrong identity: id=%q code=%q", reusedEast.ID, reusedEast.Query["amnezia_server_country_code"])
+	}
+	activeSess.ProfileID = "amnezia-us-west"
+	activeSess.ProfileName = "USA West"
+	// (g) World-readable AWG config permissions must NOT be reused.
 	if err := os.Chmod(awgPath, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: true}); ok {
+	if _, _, ok := tryReuseActiveAWGRuntime(eff, catalogProfile, startOptions{serverName: "amnezia", configProfile: "us", reuseActiveAWG: true}, nil); ok {
 		t.Fatal("tryReuseActiveAWGRuntime must refuse non-0600 AWG config file")
 	}
 }

@@ -389,6 +389,47 @@ func (a *App) applyFailClosedBeforeStart(cfg config.ProjectConfig) {
 	a.refreshFailClosedAfterStart(policy, err, cfg.TunAddresses())
 }
 
+// warnIfFailClosedBlocking prints an unmistakable 1-line notice whenever the
+// PF fail_closed guard remains armed and actively blocking traffic while the
+// tunnel is down (for example after explicit `wave-tun stop` or a failed start).
+// It is strictly read-only and NEVER disarms the guard.
+func (a *App) warnIfFailClosedBlocking(cfg config.ProjectConfig) {
+	if !failClosedHelperReadyCLI() {
+		return
+	}
+	st, err := failClosedStatusCLI(vpncore.DefaultServiceConfig())
+	if err != nil || !st.Enforcing {
+		return
+	}
+	policy, perr := cfg.FailClosedPolicy()
+	tunIface := cfg.TunInterfaceName()
+	services := "configured services"
+	if perr == nil {
+		if strings.TrimSpace(policy.TunnelInterface) != "" {
+			tunIface = strings.TrimSpace(policy.TunnelInterface)
+		}
+		if names := serviceNames(policy); names != "" && names != "none" {
+			services = names
+		}
+	}
+	ifs, ierr := failClosedInterfacesCLI()
+	if ierr != nil {
+		fmt.Fprintf(a.stderr, "fail_closed guard is ACTIVE (could not verify tunnel interface %s: %v); run 'wave-tun failclosed off' if you want direct access\n", tunIface, ierr)
+		return
+	}
+	tunnelUp := false
+	for _, i := range ifs {
+		if i.Name == tunIface && i.Up {
+			tunnelUp = true
+			break
+		}
+	}
+	if tunnelUp {
+		return
+	}
+	fmt.Fprintf(a.stderr, "fail_closed guard remains ACTIVE (blocking %s while tunnel is down); run 'wave-tun failclosed off' if you want direct access\n", services)
+}
+
 func (a *App) runGuard(args []string) int {
 	if len(args) == 0 {
 		fmt.Fprintf(a.stderr, "usage: %s guard on|off|apply|status [--config path]\n", a.programName)

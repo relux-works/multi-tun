@@ -82,6 +82,17 @@ func deadEndpointsLockPath(cacheDir string) string {
 	return filepath.Join(recoveryDir(cacheDir), "awg-dead-endpoints.lock")
 }
 
+// DeadServersPath returns the owner-private cooldown table path for dead AWG
+// gateway server codes, stored separately from awg-dead-endpoints.json so older
+// daemons writing endpoint cooldowns never erase server-level entries.
+func DeadServersPath(cacheDir string) string {
+	return filepath.Join(recoveryDir(cacheDir), "awg-dead-servers.json")
+}
+
+func deadServersLockPath(cacheDir string) string {
+	return filepath.Join(recoveryDir(cacheDir), "awg-dead-servers.lock")
+}
+
 func verifyOwnedDir(path string, requirePrivatePerms bool) error {
 	st, err := os.Lstat(path)
 	if err != nil {
@@ -313,6 +324,72 @@ func LoadLastKnownGood(cacheDir string, q LastKnownGoodQuery) (LastKnownGoodReco
 	return rec, nil
 }
 
+// HasProtectedLKGForServer reports whether ANY persisted LKG record in cacheDir
+// sharing the credential source (when provided) currently protects serverCode
+// with a valid, non-cooled endpoint different from deadEP. Fails closed (returns
+// true and an error) when the recovery directory cannot be inspected safely so
+// callers never revoke an active server assignment blindly.
+func HasProtectedLKGForServer(cacheDir, serverCode, sourceRef, deadEP string, now time.Time) (bool, error) {
+	serverCode = strings.ToLower(strings.TrimSpace(serverCode))
+	if strings.TrimSpace(cacheDir) == "" || serverCode == "" {
+		return false, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	dir, err := verifyRecoveryDirs(cacheDir, false)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return true, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return true, err
+	}
+	src := strings.TrimSpace(sourceRef)
+	deadEP = strings.TrimSpace(deadEP)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "awg-lkg-") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		data, rerr := readPrivateBytes(filepath.Join(dir, name), maxRecoveryFileBytes)
+		if rerr != nil {
+			if os.IsNotExist(rerr) {
+				continue
+			}
+			// Fail closed if an existing LKG record cannot be read safely.
+			return true, rerr
+		}
+		var rec LastKnownGoodRecord
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+		if derr := dec.Decode(&rec); derr != nil || rec.Version != 1 {
+			continue
+		}
+		if err := ValidateRuntimeConfig(rec.Runtime); err != nil {
+			continue
+		}
+		if src != "" && strings.TrimSpace(rec.SourceRef) != "" && rec.SourceRef != src {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(rec.ServerCountryCode), serverCode) &&
+			!strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(rec.ProfileID), "amnezia-"), serverCode) {
+			continue
+		}
+		lkgEP := strings.TrimSpace(rec.Runtime.Endpoint)
+		if lkgEP != "" && lkgEP != deadEP && !IsEndpointOnCooldown(cacheDir, lkgEP, now) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // DeadEndpointEntry records one cooled-down AWG endpoint (host:port) with bounded TTL.
 type DeadEndpointEntry struct {
 	Endpoint  string    `json:"endpoint"`
@@ -322,9 +399,24 @@ type DeadEndpointEntry struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
+// DeadServerEntry records one cooled-down AWG gateway server code (e.g.
+// "us-west") that repeatedly failed readiness or handed out dead ports.
+type DeadServerEntry struct {
+	ServerCode string    `json:"server_code"`
+	Scope      string    `json:"scope,omitempty"`
+	Reason     string    `json:"reason,omitempty"`
+	MarkedAt   time.Time `json:"marked_at"`
+	ExpiresAt  time.Time `json:"expires_at"`
+}
+
 type deadEndpointStore struct {
 	Version int                          `json:"version"`
 	Entries map[string]DeadEndpointEntry `json:"entries"`
+}
+
+type deadServerStore struct {
+	Version int                        `json:"version"`
+	Servers map[string]DeadServerEntry `json:"servers"`
 }
 
 func sanitizeReasonCode(raw string) string {
@@ -351,11 +443,10 @@ func sanitizeReasonCode(raw string) string {
 	return out
 }
 
-func withDeadEndpointLock(cacheDir string, fn func() error) error {
+func withRecoveryLock(cacheDir, lockPath string, fn func() error) error {
 	if _, err := verifyRecoveryDirs(cacheDir, true); err != nil {
 		return err
 	}
-	lockPath := deadEndpointsLockPath(cacheDir)
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return err
@@ -368,8 +459,19 @@ func withDeadEndpointLock(cacheDir string, fn func() error) error {
 	return fn()
 }
 
+func withDeadEndpointLock(cacheDir string, fn func() error) error {
+	return withRecoveryLock(cacheDir, deadEndpointsLockPath(cacheDir), fn)
+}
+
+func withDeadServerLock(cacheDir string, fn func() error) error {
+	return withRecoveryLock(cacheDir, deadServersLockPath(cacheDir), fn)
+}
+
 func loadDeadStore(cacheDir string, now time.Time) deadEndpointStore {
-	out := deadEndpointStore{Version: 1, Entries: map[string]DeadEndpointEntry{}}
+	out := deadEndpointStore{
+		Version: 1,
+		Entries: map[string]DeadEndpointEntry{},
+	}
 	if _, err := verifyRecoveryDirs(cacheDir, false); err != nil {
 		return out
 	}
@@ -388,6 +490,33 @@ func loadDeadStore(cacheDir string, now time.Time) deadEndpointStore {
 		}
 		entry.Endpoint = ep
 		out.Entries[ep] = entry
+	}
+	return out
+}
+
+func loadDeadServerStore(cacheDir string, now time.Time) deadServerStore {
+	out := deadServerStore{
+		Version: 1,
+		Servers: map[string]DeadServerEntry{},
+	}
+	if _, err := verifyRecoveryDirs(cacheDir, false); err != nil {
+		return out
+	}
+	data, err := readPrivateBytes(DeadServersPath(cacheDir), maxRecoveryFileBytes)
+	if err != nil {
+		return out
+	}
+	var raw deadServerStore
+	if err := json.Unmarshal(data, &raw); err != nil || raw.Version != 1 {
+		return out
+	}
+	for code, entry := range raw.Servers {
+		code = strings.ToLower(strings.TrimSpace(code))
+		if code == "" || !entry.ExpiresAt.After(now) {
+			continue
+		}
+		entry.ServerCode = code
+		out.Servers[code] = entry
 	}
 	return out
 }
@@ -468,6 +597,82 @@ func IsEndpointOnCooldown(cacheDir, endpoint string, now time.Time) bool {
 	}
 	store := loadDeadStore(cacheDir, now)
 	entry, ok := store.Entries[endpoint]
+	return ok && entry.ExpiresAt.After(now)
+}
+
+// MarkServerDead records a gateway server code (e.g. "us-west") on cooldown
+// under an interprocess flock in awg-dead-servers.json so retries immediately
+// prefer healthy same-country siblings without clobbering awg-dead-endpoints.json.
+func MarkServerDead(cacheDir, serverCode, scope, reason string, ttl time.Duration, now time.Time) error {
+	serverCode = strings.ToLower(strings.TrimSpace(serverCode))
+	if strings.TrimSpace(cacheDir) == "" || serverCode == "" {
+		return nil
+	}
+	if ttl <= 0 {
+		ttl = DefaultDeadEndpointCooldown
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return withDeadServerLock(cacheDir, func() error {
+		store := loadDeadServerStore(cacheDir, now)
+		store.Servers[serverCode] = DeadServerEntry{
+			ServerCode: serverCode,
+			Scope:      sanitizeReasonCode(scope),
+			Reason:     sanitizeReasonCode(reason),
+			MarkedAt:   now.UTC(),
+			ExpiresAt:  now.UTC().Add(ttl),
+		}
+		if len(store.Servers) > maxDeadEndpointEntries {
+			all := make([]DeadServerEntry, 0, len(store.Servers))
+			for _, e := range store.Servers {
+				all = append(all, e)
+			}
+			sort.Slice(all, func(i, j int) bool {
+				return all[i].ExpiresAt.Before(all[j].ExpiresAt)
+			})
+			for i := 0; i < len(all)-maxDeadEndpointEntries; i++ {
+				delete(store.Servers, all[i].ServerCode)
+			}
+		}
+		return writePrivateJSON(cacheDir, filepath.Base(DeadServersPath(cacheDir)), store)
+	})
+}
+
+// ClearServerCooldown removes serverCode from the server-level cooldown store
+// once a session on that server proves healthy or starts cleanly.
+func ClearServerCooldown(cacheDir, serverCode string, now time.Time) error {
+	serverCode = strings.ToLower(strings.TrimSpace(serverCode))
+	if strings.TrimSpace(cacheDir) == "" || serverCode == "" {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if _, err := os.Lstat(DeadServersPath(cacheDir)); os.IsNotExist(err) {
+		return nil
+	}
+	return withDeadServerLock(cacheDir, func() error {
+		store := loadDeadServerStore(cacheDir, now)
+		if _, ok := store.Servers[serverCode]; !ok {
+			return nil
+		}
+		delete(store.Servers, serverCode)
+		return writePrivateJSON(cacheDir, filepath.Base(DeadServersPath(cacheDir)), store)
+	})
+}
+
+// IsServerOnCooldown reports whether a gateway server code is currently on cooldown.
+func IsServerOnCooldown(cacheDir, serverCode string, now time.Time) bool {
+	serverCode = strings.ToLower(strings.TrimSpace(serverCode))
+	if strings.TrimSpace(cacheDir) == "" || serverCode == "" {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	store := loadDeadServerStore(cacheDir, now)
+	entry, ok := store.Servers[serverCode]
 	return ok && entry.ExpiresAt.After(now)
 }
 
